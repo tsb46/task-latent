@@ -8,7 +8,12 @@ from typing import Literal
 
 from bids import BIDSLayout, BIDSLayoutIndexer
 
-from task_latent.constants import IBC_DATA_DIR
+from task_latent.constants import (
+    LANGUAGE_DERIVATIVES_DIR,
+    LANGUAGE_RAW_DIR,
+    MULTITASK_DERIVATIVES_DIR,
+    MULTITASK_RAW_DIR,
+)
 
 
 class FileMapper:
@@ -16,13 +21,13 @@ class FileMapper:
     Maps file paths for a specific subject's fMRI data in BIDS dataset.
     """
 
-    def __init__(self, dataset: Literal["ibc"], subject: str):
+    def __init__(self, dataset: Literal["multitask", "language"], subject: str):
         """
         Initialize the FileMapper for a specific subject.
 
         Parameters
         ----------
-        dataset : {'ibc'}
+        dataset : {'multitask', 'language'}
             The dataset name.
         subject : str
             The subject identifier.
@@ -41,31 +46,41 @@ class FileMapper:
         """
         # create ignore pattern for other subjects to speed up layout initialization
         indexer = BIDSLayoutIndexer(ignore=[re.compile(f"(sub-(?!{self.subject}).*/)")])
-        # The BIDSLayout initialization can be slow, especially for large datasets
-        if self.dataset == "ibc":
-            self.layout = BIDSLayout(
-                IBC_DATA_DIR,
-                indexer=indexer,
-                is_derivative=True,
-            )
+        # get data directories
+        if self.dataset == "multitask":
+            raw_dir = MULTITASK_RAW_DIR
+            deriv_dir = MULTITASK_DERIVATIVES_DIR
+        elif self.dataset == "language":
+            raw_dir = LANGUAGE_RAW_DIR
+            deriv_dir = LANGUAGE_DERIVATIVES_DIR
         else:
-            raise ValueError("Dataset must be 'ibc' for FileMapper.")
+            raise ValueError(
+                "Dataset must be 'multitask' or 'language' for FileMapper."
+            )
+        # The BIDSLayout initialization can be slow, especially for large datasets, use the ignore pattern to speed it up
+        self.layout = BIDSLayout(
+            raw_dir,
+            indexer=indexer,
+            derivatives=deriv_dir,  # type: ignore
+        )
 
         # get available subjects in the dataset
         self.available_subjects = self.layout.get_subjects()
         # check whether any subjects are found
         if not self.available_subjects:
             raise RuntimeError(
-                f"No subjects found in BIDS directory: {IBC_DATA_DIR if self.dataset == 'ibc' else None}"
+                f"No subjects found in BIDS directory: {raw_dir} or {deriv_dir}"
             )
 
         # check if subject is valid
         if self.subject not in self.available_subjects:
             raise ValueError(f"Subject '{self.subject}' not found in dataset.")
         # get the sessions for the subject
-        self.sessions = self.layout.get_sessions(subject=self.subject)
+        self.sessions = self.layout.get_sessions(
+            scope="derivatives", subject=self.subject
+        )
         # get the tasks for the subject
-        self.tasks = self.layout.get_tasks(subject=self.subject)
+        self.tasks = self.layout.get_tasks(scope="derivatives", subject=self.subject)
         # create a nested dictionary to store iterations over tasks, sessions, and runs
         self._create_task_session_run_iter()
 
@@ -229,7 +244,6 @@ class FileMapper:
         session: str,
         task: str,
         run: str | None = None,
-        ped: Literal["ap", "pa"] | None = None,
     ) -> list[str]:
         """
         Get the event files for a specific session and task.
@@ -242,28 +256,33 @@ class FileMapper:
             The task identifier.
         run : str, optional
             The run identifier. If provided, only files for this run will be returned.
-        ped : Literal['ap', 'pa'] | None, optional
-            The phase encoding direction. If provided, only files for this phase encoding direction will be returned
 
         Returns
         -------
         list of str
             List of event file paths.
         """
-        bids_files = self.layout.get(
-            subject=self.subject,
-            session=session,
-            task=task,
-            suffix="events",
-            extension=".tsv",
-            run=run,
-        )
+        # .get() doesn't return files if run is None, so we handle both cases
+        if run is None:
+            bids_files = self.layout.get(
+                scope="raw",
+                subject=self.subject,
+                session=session,
+                task=task,
+                suffix="events",
+                extension=".tsv",
+            )
+        else:
+            bids_files = self.layout.get(
+                scope="raw",
+                subject=self.subject,
+                session=session,
+                task=task,
+                suffix="events",
+                extension=".tsv",
+                run=run,
+            )
         filenames = [f.path for f in bids_files]
-
-        # for some reason, filtering by PhaseEncodingDirection entity does not work for some files
-        # so we will filter manually after retrieving the files
-        if ped is not None:
-            filenames = [f for f in filenames if f"dir-{ped}" in f]
 
         return filenames
 
@@ -272,7 +291,6 @@ class FileMapper:
         session: str,
         task: str,
         run: str | None = None,
-        ped: Literal["ap", "pa"] | None = None,
         desc: Literal["preproc", "preprocfinal"] | None = "preproc",
         extension: str = ".nii.gz",
     ) -> list[str]:
@@ -287,8 +305,6 @@ class FileMapper:
             The task identifier.
         run : str, optional
             The run identifier. If provided, only files for this run will be returned.
-        ped : Literal['ap', 'pa'] | None, optional
-            The phase encoding direction. If provided, only files for this phase encoding direction will be returned.
         desc : Literal['preproc', 'preprocfinal'] | None, optional
             The description entity to filter files. Defaults to 'preproc' for
             the output of fMRIPrep preprocessing. Use 'preprocfinal' for
@@ -303,22 +319,30 @@ class FileMapper:
         list of str
             A list of fMRI file paths.
         """
-        bids_files = self.layout.get(
-            subject=self.subject,
-            session=session,
-            task=task,
-            suffix="bold",
-            extension=extension,
-            run=run,
-            desc=desc,
-        )
+        # .get() doesn't return files if run is None
+        if run is None:
+            bids_files = self.layout.get(
+                scope="derivatives",
+                subject=self.subject,
+                session=session,
+                task=task,
+                suffix="bold",
+                extension=extension,
+                desc=desc,
+            )
+        else:
+            bids_files = self.layout.get(
+                scope="derivatives",
+                subject=self.subject,
+                session=session,
+                task=task,
+                suffix="bold",
+                extension=extension,
+                run=run,
+                desc=desc,
+            )
 
         filenames = [f.path for f in bids_files]
-
-        # for some reason, filtering by PhaseEncodingDirection entity does not work for some files
-        # so we will filter manually after retrieving the files
-        if ped is not None:
-            filenames = [f for f in filenames if f"dir-{ped}" in f]
 
         return filenames
 
@@ -327,7 +351,6 @@ class FileMapper:
         session: str,
         task: str,
         run: str | None = None,
-        ped: Literal["ap", "pa"] | None = None,
     ) -> list[str]:
         """
         Get the confound time series fMRIPrep output file paths for a specific session and task.
@@ -340,29 +363,36 @@ class FileMapper:
             The task identifier.
         run : str, optional
             The run identifier. If provided, only files for this run will be returned.
-        ped : Literal['ap', 'pa'] | None, optional
-            The phase encoding direction. If provided, only files for this phase encoding direction will be returned
 
         Returns
         -------
         list of str
             A list of confound file paths.
         """
-        bids_files = self.layout.get(
-            subject=self.subject,
-            session=session,
-            task=task,
-            suffix="timeseries",
-            desc="confounds",
-            extension=".tsv",
-            run=run,
-        )
-        filenames = [f.path for f in bids_files]
+        # .get() doesn't return files if run is None, so we handle both cases
+        if run is None:
+            bids_files = self.layout.get(
+                scope="derivatives",
+                subject=self.subject,
+                session=session,
+                task=task,
+                suffix="timeseries",
+                desc="confounds",
+                extension=".tsv",
+            )
+        else:
+            bids_files = self.layout.get(
+                scope="derivatives",
+                subject=self.subject,
+                session=session,
+                task=task,
+                suffix="timeseries",
+                desc="confounds",
+                extension=".tsv",
+                run=run,
+            )
 
-        # for some reason, filtering by PhaseEncodingDirection entity does not work for some files
-        # so we will filter manually after retrieving the files
-        if ped is not None:
-            filenames = [f for f in filenames if f"dir-{ped}" in f]
+        filenames = [f.path for f in bids_files]
 
         return filenames
 
@@ -380,26 +410,34 @@ class FileMapper:
         float
             The repetition time (TR) in seconds.
         """
-        tr = self.layout.get_tr(derivatives=True, subject=self.subject, task=task)
+        tr = self.layout.get_tr(
+            derivatives=True,
+            subject=self.subject,
+            task=task,
+            desc="preproc",
+        )
         return tr
 
     def _create_task_session_run_iter(self) -> None:
         """
         Create a nested dictionary to store iterations over tasks, sessions, and runs.
-        The structure is: {task: {session: [(ped, run), ...]}}
+        The structure is: {task: {session: [run, ...]}}
         """
         self.tasks_iter = {}
         for task in self.tasks:
             self.tasks_iter[task] = {}
             # get sessions for task
-            task_sessions = self.layout.get_sessions(subject=self.subject, task=task)
+            task_sessions = self.layout.get_sessions(
+                scope="derivatives", subject=self.subject, task=task
+            )
             for session in task_sessions:
                 found_files = self.layout.get(
-                    subject=self.subject, session=session, task=task
+                    scope="derivatives",
+                    subject=self.subject,
+                    session=session,
+                    task=task,
                 )
                 found_file_ents = [f.get_entities() for f in found_files]
-                # get unique (PhaseEncodingDirection, run) pairs for this session and task
-                unique_dir_runs = {
-                    (f.get("direction"), f.get("run")) for f in found_file_ents
-                }
-                self.tasks_iter[task][session] = list(unique_dir_runs)
+                # get runs for this session and task
+                unique_runs = {f.get("run") for f in found_file_ents}
+                self.tasks_iter[task][session] = list(unique_runs)

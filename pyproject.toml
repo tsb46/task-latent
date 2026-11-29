@@ -13,11 +13,18 @@ dependencies = [
     "pybids>=0.22.0",
     "pandas==2.3.2",
     "numpy<2.5",
-    "scikit-learn==1.7.2",
+    "scikit-learn>=1.9.0",
     "scipy==1.16.3",
+    "threadpoolctl>=3.1",
     "formulaic>=1.2.2",
     "matplotlib>=3.11.1",
+    "scs>=3.3.2",
 ]
 
 [tool.setuptools.packages.find]
 include = ["task_latent"]
+
+[dependency-groups]
+templates = [
+    "templateflow>=25.1.2",
+]

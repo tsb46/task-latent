@@ -306,7 +306,7 @@ def convolve_event_with_basis(
     basis: HRFBasis,
     per_condition_normalization: bool = True,
     per_task_normalization: bool = False,
-    slicetime_ref: float = 0.0,
+    slicetime_ref: float = 0.5,
     cols_to_keep: list[str] | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """
@@ -336,7 +336,7 @@ def convolve_event_with_basis(
         Whether to normalize (frobenius norm) the convolved regressors within each the task. This can be applied to ensure
         that the model is not biased toward tasks with more conditions. Default is False.
 
-    slicetime_ref : float, default=0.0
+    slicetime_ref : float, default=0.5
         Fraction of a TR (0 to 1) at which each volume is considered sampled; frame i is
         placed at (i + slicetime_ref) * tr seconds. Use 0.5 for data slice-time corrected to
         the middle of the TR (fMRIPrep default).

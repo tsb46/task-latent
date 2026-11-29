@@ -1,10 +1,7 @@
 """
-Class for managing and loading preprocessed dataset files for
-a given subject in the IBC dataset.
+Class for managing and loading preprocessed dataset files
 """
 
-import json
-import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -14,7 +11,16 @@ import pandas as pd
 from nilearn.masking import apply_mask, unmask
 from scipy.stats import zscore
 
-from task_latent.constants import MASK
+from task_latent.constants import (
+    LANGUAGE_REST_LABEL_TASK,
+    MASK,
+    MULTITASK_REST_LABEL_TASK_A,
+    MULTITASK_REST_LABEL_TASK_B,
+)
+from task_latent.dataset.events import (
+    get_condition_onset_offsets,
+    multitask_block_grouper,
+)
 from task_latent.io.file import FileMapper
 
 
@@ -28,17 +34,19 @@ class ScanMetadata:
     label: str
         Task label
     conditions: str
-        Task conditions after grouping and exclusion - as specified in the `ibc_conditions.json` file
+        Task conditions
     tr: float
         Repetition time of the fMRI scan in seconds
     n_frames: int
         Number of frames in the fMRI scan
-    ped: str
-        Phase encoding
     session: str
         Session label for task
     run: str, optional
         Run label, if multiple runs for task
+    scan_index: int
+        Index of the scan within the dataset.
+    condition_onset_offsets: dict[str, tuple[float, float]]
+        Onset and offset of each condition in TR units.
 
     """
 
@@ -46,9 +54,10 @@ class ScanMetadata:
     conditions: list[str]
     tr: float
     n_frames: int
-    ped: Literal["pa", "ap"]
     session: str
     run: str | None
+    scan_index: int
+    condition_onset_offsets: dict[str, tuple[float, float]]
 
 
 # Dataset class
@@ -67,9 +76,8 @@ class Dataset:
     scan_metadata: list[ScanMetadata]
         List of scan metadata. Order of metadata objects matches the scans in the
         fMRI list.
-    task_index: dict[str, list[int]]
-        Dict containing the indices of each run for the same task in the
-        data lists (fmri, events, scan_metadata)
+    task_conditions: list[str]
+        List of unique task conditions across all scans.
     subject: str
         Subject label
     normalize: bool
@@ -81,10 +89,8 @@ class Dataset:
     fmri: list[np.ndarray]
     events: list[pd.DataFrame]
     scan_metadata: list[ScanMetadata]
-    # task to list index
-    task_index: dict[str, list[int]]
     # conditions metadata
-    task_conditions: dict[str, list[str]]
+    task_conditions: list[str]
     # load parameters
     subject: str
     normalize: bool
@@ -92,18 +98,18 @@ class Dataset:
 
 class DataLoader:
     """
-    Class for managing and loading preprocessed dataset files for a given subject in
-    the IBC dataset. FMRI dataset is returned as a 2D array  list
-    of 2D arrays (one per session) depending on the `concatenate` parameter. Event data is
-    returned as a pandas DataFrame or list of DataFrames (one per session) depending on the
-    `concatenate` parameter.
+    Class for managing and loading preprocessed dataset files for a given subject.
+    FMRI data is returned as a list of 2D arrays and event data is returned as a list of
+    pandas Dataframes (one per run).
 
     Parameters
     ----------
     dataset : str
-        The dataset name. Currently only supports "ibc".
+        The dataset name. Currently only 'multitask' and 'language' are supported.
     subject : str
         The subject identifier.
+    exclude_rest: bool
+        Whether to exclude rest runs from the dataset. Default is True.
 
     Attributes
     ----------
@@ -113,8 +119,6 @@ class DataLoader:
         A list of available tasks for the subject.
     sessions : list[str]
         A list of available sessions for the subject.
-    condition_metadata : dict
-        A dictionary containing condition metadata for tasks, loaded from `ibc_conditions.json` file.
     mask : nib.Nifti1Image
         A brain mask in the same space as the fMRI data, loaded from a NIfTI file. Defined in `task_latent.constants.MASK`.
 
@@ -122,8 +126,8 @@ class DataLoader:
     -------
     load(task: list[str] | None = None, normalize: bool = True, verbose: bool = True) -> Dataset
         Load the preprocessed dataset files for the subject, returning a Dataset object.
-    events_to_df(fp_event: str, ped: str, session: str, drop_time: float | None = None, condition_grouper: dict | None = None, condition_ignore: list[str] | None = None) -> pd.DataFrame
-        Load bids-formatted event file to a pandas DataFrame
+    events_to_df(fp_event: str, ped: str, session: str, drop_time: float | None = None, condition_grouper: dict | None = None, condition_ignore: list[str] | None = None) -> tuple[pd.DataFrame, list[str], dict[str, tuple[float, float]]]
+        Load bids-formatted event file to a pandas DataFrame, returning the dataframe, list of conditions, and condition onset offsets.
     load_fmri(fp: str, normalize: bool = False, convert_to_2d: bool = True, verbose: bool = True) -> np.ndarray
         Load the preprocessed fMRI data from a NIfTI file.
     to_4d(fmri_data: np.ndarray) -> nib.Nifti1Image
@@ -131,19 +135,26 @@ class DataLoader:
 
     """
 
-    def __init__(self, dataset: Literal["ibc"], subject: str):
+    def __init__(
+        self,
+        dataset: Literal["multitask", "language"],
+        subject: str,
+        exclude_rest: bool = True,
+    ):
         """
-        Initialize the DataLoader class for a specific subject in the IBC dataset.
+        Initialize the DataLoader class for a specific subject in the dataset.
 
         Parameters
         ----------
         dataset : str
-            The dataset name. Currently only supports "ibc".
+            The dataset name. Currently only 'multitask' and 'language' are supported.
         subject : str
             The subject identifier.
+        exclude_rest : bool, optional
+            Whether to exclude rest runs from the dataset. Default is True.
         """
-        # ensure dataset is 'ibc'
-        if dataset != "ibc":
+        # ensure dataset is 'multitask' or 'language'
+        if dataset not in ["multitask", "language"]:
             raise ValueError(f"Dataset '{dataset}' is not supported for DataLoader.")
         # ensure subject is passed
         if not subject:
@@ -152,19 +163,13 @@ class DataLoader:
         self.dataset = dataset
         # map file paths associated to subject
         self.file_mapper = FileMapper(dataset=dataset, subject=subject)
-        # get available tasks from mapper
-        self.tasks = self.file_mapper.tasks
         # get available sessions from mapper
         self.sessions = self.file_mapper.sessions
-        # load condition metadata for tasks from JSON file
-        # Conditions for IBC tasks
-        with open("task_latent/dataset/ibc_conditions.json", "r") as f:
-            try:
-                # load JSON and convert nulls to NaN for consistency
-                self.condition_metadata = json.load(f, object_hook=convert_none_to_nan)
-            except json.JSONDecodeError as e:
-                raise ValueError(f"Error loading IBC conditions JSON file: {e}") from e
-
+        self.exclude_rest = exclude_rest
+        # get available tasks from mapper
+        self.tasks = [
+            t for t in self.file_mapper.tasks if not (self.exclude_rest and t == "rest")
+        ]
         # attach mask to instance
         self.mask = nib.load(MASK)
 
@@ -202,49 +207,21 @@ class DataLoader:
         fmri = []
         events = []
         scan_metadata = []
-        # counter for indexing tasks in the data lists
-        task_index = {
-            t: []
-            for t in tasks
-            if self.condition_metadata.get(t, {}).get("keep", False)
-        }
         scan_indx = 0
         # iterate through tasks to load data
         for task in tasks:
             if verbose:
                 print(f"Loading data for task '{task}'...")
 
-            # check whether the task is marked to be kept in the conditions JSON file
-            task_metadata = self.condition_metadata.get(task, {})
-            if not task_metadata.get("keep", False):
-                if verbose:
-                    print(
-                        f"  Skipping task '{task}' as it is marked to be ignored in the conditions JSON file."
-                    )
-                continue
             # get tr for task
             tr = self.file_mapper.get_tr(task)
 
-            # get conditions for task
-            try:
-                condition_metadata = self.condition_metadata[task]
-            except KeyError:
-                raise ValueError(
-                    f"No condition metadata found for task '{task}' in IBC conditions JSON file."
-                )
-            conditions = condition_metadata.get("condition", [])
-            # get grouping of conditions, if any
-            condition_grouper = condition_metadata.get("condition_grouper", None)
-            if condition_grouper is None:
-                raise ValueError(f"No condition_grouper found for task '{task}'.")
-            # get conditions to ignore, if any
-            condition_ignore = condition_metadata.get("condition_ignore", [])
-
-            # get (run, phase-encoding direction) pairs available for task
-            runs_ped_pairs = self.file_mapper.tasks_iter[task]
+            # get runs available for task
+            runs = self.file_mapper.tasks_iter[task]
 
             # get sessions avaialble for task
             task_sessions = self.file_mapper.get_sessions_task(task)
+
             # check if sessions are available for task
             if len(task_sessions) == 0:
                 raise ValueError(
@@ -255,26 +232,25 @@ class DataLoader:
             for session in task_sessions:
                 if verbose:
                     print(f"  Loading session '{session}'...")
-                # loop through runs and phase encoding directions for this session
-                for ped, run in runs_ped_pairs[session]:
+                # loop through runs for this session
+                for run in runs[session]:
                     if verbose:
-                        print(f"    Loading ped '{ped}' run '{run}'...")
+                        print(f"    Loading run '{run}'...")
                     fmri_files = self.file_mapper.get_session_fmri_files(
-                        session, task, ped=ped, run=run, desc="preprocfinal"
+                        session, task, run=run, desc="preprocfinal"
                     )
                     # if no fMRI file is found, raise error
                     if len(fmri_files) == 0:
                         raise ValueError(
                             f"No fMRI file found for session '{session}' "
-                            f"and task '{task}' and phase encoding direction '{ped}' "
+                            f"and task '{task}' "
                             f"and run {run}."
                         )
                     elif len(fmri_files) > 1:
                         # raise error if multiple fMRI files are found
                         raise ValueError(
                             f"Multiple fMRI files found for session '{session}' "
-                            f"and task '{task}' and phase encoding direction '{ped}' "
-                            f"and run {run}."
+                            f"and task '{task}' and run {run}."
                         )
                     # load fMRI file into 2D array or 4D image
                     fmri_data = self.load_fmri(
@@ -286,47 +262,50 @@ class DataLoader:
                     fmri.append(fmri_data)
 
                     # load event files
-                    event_file = self.file_mapper.get_session_event_files(
-                        session, task, ped=ped, run=run
-                    )
-                    if len(event_file) == 0:
-                        raise ValueError(
-                            f"Warning: No event file found for session '{session}' "
-                            f"and task '{task}' and phase encoding direction '{ped}' "
-                            f"and run {run}."
+                    if not self.exclude_rest and task == "rest":
+                        # if excluding rest session, create an empty event dataframe for rest runs
+                        event_df = pd.DataFrame()
+                        conditions = []
+                        condition_onset_offsets = {}
+                    else:
+                        event_file = self.file_mapper.get_session_event_files(
+                            session, task, run=run
                         )
-                    elif len(event_file) > 1:
-                        raise ValueError(
-                            f"Multiple event files found for session '{session}' "
-                            f"and task '{task}' and phase encoding direction '{ped}' "
-                            f"and run {run}."
+                        if len(event_file) == 0:
+                            raise ValueError(
+                                f"Warning: No event file found for session '{session}' "
+                                f"and task '{task}' and run {run}."
+                            )
+                        elif len(event_file) > 1:
+                            raise ValueError(
+                                f"Multiple event files found for session '{session}' "
+                                f"and task '{task}' "
+                                f"and run {run}."
+                            )
+                        # convert event file to dataframe
+                        event_df, conditions, condition_onset_offsets = (
+                            self.events_to_df(
+                                fp_event=event_file[0],
+                                task=task,
+                                session=session,
+                                run=run,
+                                tr=tr,
+                            )
                         )
-                    # convert event file to dataframe
-                    event_df = self.events_to_df(
-                        fp_event=event_file[0],
-                        task=task,
-                        ped=ped,
-                        session=session,
-                        conditions=conditions,
-                        condition_grouper=condition_grouper,
-                        condition_ignore=condition_ignore,
-                    )
                     events.append(event_df)
 
                     # create scan metadata object
                     metadata = ScanMetadata(
                         label=task,
                         conditions=conditions,
-                        ped=ped,
                         tr=tr,
                         n_frames=fmri_data.shape[0],
                         session=session,
                         run=run,
+                        scan_index=scan_indx,
+                        condition_onset_offsets=condition_onset_offsets,
                     )
                     scan_metadata.append(metadata)
-
-                    # append scan index to task_index dict
-                    task_index[task].append(scan_indx)
 
                     # increment scan index for next run
                     scan_indx += 1
@@ -334,30 +313,22 @@ class DataLoader:
         if verbose:
             print(f"Data loading complete for subject '{self.subject}'")
 
+        # get unique conditions across all scans
+        unique_conditions: list[str] = list(
+            {cond for scan in scan_metadata for cond in scan.conditions}
+        )
         return Dataset(
             fmri=fmri,
             events=events,
             scan_metadata=scan_metadata,
-            task_index=task_index,
             subject=self.subject,
             normalize=normalize,
-            task_conditions={
-                task: self.condition_metadata[task]["condition"]
-                for task in tasks
-                if self.condition_metadata.get(task, {}).get("keep", False)
-            },
+            task_conditions=unique_conditions,
         )
 
     def events_to_df(
-        self,
-        fp_event: str,
-        task: str,
-        ped: str,
-        session: str,
-        conditions: list[str],
-        condition_grouper: dict | None = None,
-        condition_ignore: list[str] | None = None,
-    ) -> pd.DataFrame:
+        self, fp_event: str, task: str, session: str, run: int, tr: float
+    ) -> tuple[pd.DataFrame, list[str], dict[str, tuple[float, float]]]:
         """
         Load BIDS-formatted event files as a pandas DataFrame.
 
@@ -369,55 +340,68 @@ class DataLoader:
             Task label
         session : str
             The session identifier.
-        ped: str
-            The phase encoding direction.
-        conditions: list[str]
-            The conditions for the task (after grouping and exclusion).
-        condition_grouper : dict, optional
-            A dictionary mapping original condition names to grouped condition names.
-            If provided, conditions will be grouped accordingly. Default is None.
-        condition_ignore : List[str], optional
-            A list of condition names to ignore. If provided, events with these condition names
-            will be removed from the DataFrame. Default is None.
+        run : int
+            The run number.
+        tr : float
+            The repetition time (TR) of the fMRI acquisition.
 
         Returns
         -------
         pd.DataFrame
             The event data as a pandas DataFrame.
+        list of str
+            The list of conditions present in the event file.
+        dict[str, tuple[float, float]]
+            The onset and offset of each condition in TR units.
         """
         event_df = pd.read_csv(fp_event, delimiter="\t")
         event_df = event_df.sort_values(by="onset")
         # insert session column
         event_df.insert(0, "session", session)
-        # insert ped column
-        event_df.insert(1, "ped", ped)
+        # insert task column
+        event_df.insert(1, "task", task)
+        # insert run column
+        event_df.insert(2, "run", run)
+        # handle multitask block grouping
+        if self.dataset == "multitask":
+            event_df = multitask_block_grouper(event_df)
+            condition_onset_offsets = get_condition_onset_offsets(
+                event_df,
+                task_grouper_cols=["task"],
+                tr=tr,
+                task_col="task",
+                offset_pad=5.0,
+            )
+        elif self.dataset == "language":
+            # The BIDS task is the whole battery; trial types identify its blocks.
+            condition_onset_offsets = get_condition_onset_offsets(
+                event_df,
+                task_grouper_cols=["trial_type"],
+                tr=tr,
+                task_col="trial_type",
+                offset_pad=5.0,
+            )
+        else:
+            raise ValueError(f"Unsupported dataset type: {self.dataset}")
 
-        # if condition_grouper is provided, map conditions
-        if condition_grouper is not None:
-            event_df["trial_type"] = event_df["trial_type"].replace(condition_grouper)
-        # if condition_ignore is provided, remove those conditions
-        if condition_ignore is not None:
+        # filter out rest trials
+        if self.dataset == "multitask":
             event_df = event_df[
-                ~event_df["trial_type"].isin(condition_ignore)
-            ].reset_index(drop=True)
-
-        # ensure there are no conditions in the event dataframe missing in conditions list
-        ev_conditions = event_df["trial_type"].unique()
-        for cond in ev_conditions:
-            if cond not in conditions:
-                raise ValueError(
-                    f"The event dataframe for task {task} contains a condition "
-                    f"not specified in `ibc_conditions.json`: {cond}"
+                ~event_df["trial_type"].isin(
+                    [MULTITASK_REST_LABEL_TASK_A, MULTITASK_REST_LABEL_TASK_B]
                 )
-        # ensure that all conditions in the conditions list are present in the event dataframe
-        for cond in conditions:
-            if cond not in ev_conditions:
-                raise ValueError(
-                    f"The event dataframe for task {task} is missing a condition "
-                    f"specified in `ibc_conditions.json`: {cond}"
-                )
+            ]
+        elif self.dataset == "language":
+            event_df = event_df[event_df["trial_type"] != LANGUAGE_REST_LABEL_TASK]
 
-        return event_df
+        # Rest is not modeled or included in the condition-level score summary.
+        for rest_label in (MULTITASK_REST_LABEL_TASK_A, MULTITASK_REST_LABEL_TASK_B):
+            condition_onset_offsets.pop(rest_label, None)
+
+        # get unique conditions from the event dataframe
+        conditions = event_df["trial_type"].unique()
+
+        return event_df, list(conditions), condition_onset_offsets
 
     def load_fmri(
         self,
@@ -482,16 +466,3 @@ class DataLoader:
             "to_4d did not return a Nifti1Image."
         )
         return fmri_4d_img
-
-
-def convert_none_to_nan(obj):
-    """
-    Recursively convert None values in a nested structure (dicts, lists) to NaN.
-    """
-    if isinstance(obj, dict):
-        return {k: convert_none_to_nan(v) for k, v in obj.items()}
-    elif isinstance(obj, list):
-        return [convert_none_to_nan(element) for element in obj]
-    elif obj is None:
-        return math.nan
-    return obj

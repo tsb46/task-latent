@@ -1,11 +1,11 @@
 """
-Additional preprocessing pipeline applied to minimally preprocessed IBC data.
+Additional preprocessing pipeline applied to fMRIPrep minimally preprocessed data.
 
 Steps:
 
-1) Detrending
-2) High-pass filtering (> 0.01 Hz)
-3) Standardize signal (z-score)
+1) Resample to 3mm isotropic voxels
+2) Detrending
+3) High-pass filtering (> 0.01 Hz)
 4) Smoothing
 """
 
@@ -15,7 +15,7 @@ from typing import Literal
 
 import nibabel as nib
 from joblib import Parallel, delayed
-from nilearn.image import clean_img, smooth_img
+from nilearn.image import clean_img, resample_to_img, smooth_img
 from nilearn.masking import apply_mask, unmask
 
 # File path to mask
@@ -31,26 +31,26 @@ from task_latent.preprocess.constants import (
 
 class PreprocessingPipeline:
     """
-    Preprocessing pipeline for IBC minimilly preprocessed data.
+    Preprocessing pipeline for fMRIPrep minimally preprocessed data.
 
-    This class provides methods to perform additional preprocessing steps on minimally preprocessed IBC data, including
-    detrending, high-pass filtering, standardization, and smoothing.
+    This class provides methods to perform additional preprocessing steps on fMRIPrep minimally preprocessed data,
+    including resampling, detrending, high-pass filtering, standardization, and smoothing.
     """
 
     def __init__(
         self,
-        dataset: Literal["ibc"],
+        dataset: Literal["multitask", "language"],
         subject: str,
     ) -> None:
         """Initialize the preprocessing pipeline for a specific dataset and subject.
 
         Parameters
         ----------
-            dataset (Literal['ibc']): The dataset identifier.
+            dataset (Literal['multitask', 'language']): The dataset identifier.
             subject (str): The subject identifier.
         """
         # ensure dataset is 'ibc'
-        if dataset != "ibc":
+        if dataset not in ["multitask", "language"]:
             raise ValueError(
                 f"Dataset '{dataset}' is not supported for PreprocessingPipeline."
             )
@@ -63,7 +63,7 @@ class PreprocessingPipeline:
         self.dataset = dataset
 
         # map file paths associated to subject
-        if dataset == "ibc":
+        if dataset in ["multitask", "language"]:
             self.file_mapper = FileMapper(dataset, subject)
         else:
             raise ValueError(f"Dataset '{dataset}' is not supported.")
@@ -78,7 +78,7 @@ class PreprocessingPipeline:
         verbose: bool = True,
     ) -> None:
         """
-        Perform additional preprocessing pipeline for minimally preprocessed IBC data.
+        Perform additional preprocessing pipeline for fMRIPrep minimally preprocessed data.
 
         Parameters
         ----------
@@ -119,7 +119,6 @@ class PreprocessingPipeline:
 
             # get fmri files for task
             fmri_files = self.file_mapper.get_fmri_files(task_proc, sessions=sessions)
-
             # Pre-compute transform files and output paths for each fMRI file in
             # the main process (serial) so that PyBIDS layout access and
             # file-mapper calls stay single-threaded before work is handed off
@@ -181,11 +180,10 @@ def func_volume_pipeline(
 
     Preprocessing steps:
 
-    (Perform transforms to standard space if to_std is True, using func_to_std)
-
-    1) Detrending (clean_img)
-    2) High-pass filtering (> 0.01 Hz) (clean_img)
-    3) Standardization (clean_img)
+    Steps include:
+    1) Resampling to standard space (if applicable)
+    2) Detrending (clean_img)
+    3) High-pass filtering (> 0.01 Hz) (clean_img)
     4) Smoothing (smooth_img)
 
     Parameters
@@ -242,19 +240,14 @@ def func_volume_pipeline(
     if func_img.ndim != 4:
         raise ValueError(f"func_fp must be 4D (x,y,z,t), got shape {func_img.shape}")
 
-    # Make sure func and mask grids match in XYZ.
-    if func_img.shape[:3] != mask_img.shape[:3]:
-        raise ValueError(
-            "Functional image and mask have different spatial shapes. "
-            f"func shape[:3]={func_img.shape[:3]} vs mask shape[:3]={mask_img.shape[:3]}. "
-            "Provide a mask in the same space/resolution as func_fp."
-        )
+    # resample to match the mask's spatial grid
+    func_img_proc = resample_to_img(func_img, mask_img, interpolation="continuous")
 
     # using the clean_img function to detrend, high-pass filter, and standardize the signal
     func_img_proc = clean_img(
-        func_img,
+        func_img_proc,
         detrend=detrend,
-        standardize="zscore_sample",
+        standardize=None,
         high_pass=highpass,
         mask_img=mask_img,
         t_r=tr,
@@ -284,8 +277,22 @@ def _process_single_fmri(
 ) -> None:
     """Process a single fMRI file and write the result to *output_path*.
 
-    Module-level function (no ``self``) so it can be pickled by ``joblib``
-    and executed in a worker process.
+    This function applies the additional preprocessing pipeline to a single fMRI file,
+    including resampling, detrending, high-pass filtering, standardization, and smoothing.
+
+    Args:
+        fmri_file (str): Path to the input fMRI file.
+        output_path (str): Path to save the processed fMRI file.
+        tr (float): Repetition time of the fMRI acquisition.
+        mask (str): Path to the brain mask file.
+        fwhm (float): Full width at half maximum for spatial smoothing.
+        highpass (float): High-pass filter cutoff frequency.
+        detrend (bool): Whether to detrend the fMRI signal.
+        standardize (bool): Whether to standardize the fMRI signal.
+        verbose (bool, optional): Whether to print progress messages. Defaults to True.
+
+    Raises:
+        TypeError: If the processed fMRI data is not a Nifti1Image.
     """
     if verbose:
         print(f"Preprocessing fMRI file: {fmri_file}")

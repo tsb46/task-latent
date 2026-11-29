@@ -16,6 +16,8 @@ env/
 # scratch directory and python script
 scratch.py
 scratch/
+scratch.ipynb
 
 # ignore data directory
 data/
+outputs/
