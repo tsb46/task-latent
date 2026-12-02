@@ -9,9 +9,72 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from formulaic import model_matrix
-from scipy.interpolate import interp1d
+from scipy.interpolate import CubicSpline, interp1d
 from scipy.linalg import null_space
 from scipy.signal import fftconvolve
+
+
+def build_smoothness_matrix(
+    basis: np.ndarray,
+    times: np.ndarray,
+    scales: np.ndarray,
+    duration_sec: float | None = None,
+) -> np.ndarray:
+    """Approximate integrated response curvature for ordered condition blocks.
+
+    Interpolate the sampled, possibly constrained, basis with a cubic spline
+    and integrate products of its second derivatives using two-point Gaussian
+    quadrature on each sample interval. The result approximates the curvature
+    of the original spline; its accuracy depends on the basis sampling grid.
+
+    Each block is divided by the squared condition design divisor, so the
+    penalty measures curvature of the response in raw-design units. The block
+    ordering must match the design's condition-major, basis-minor ordering.
+    ``duration_sec`` limits integration to [times[0], duration_sec].
+    """
+    basis = np.asarray(basis, dtype=float)
+    times = np.asarray(times, dtype=float)
+    scales = np.asarray(scales, dtype=float)
+    if (
+        basis.ndim != 2
+        or basis.shape[1] == 0
+        or times.ndim != 1
+        or times.size < 3
+        or basis.shape[0] != times.size
+        or not np.isfinite(basis).all()
+        or not np.isfinite(times).all()
+        or np.any(np.diff(times) <= 0)
+    ):
+        raise ValueError(
+            "basis and times must be finite, aligned, and strictly increasing with at least three samples"
+        )
+    if (
+        scales.ndim != 1
+        or scales.size == 0
+        or not np.isfinite(scales).all()
+        or np.any(scales <= 0)
+    ):
+        raise ValueError("scales must be a nonempty vector of positive finite values")
+    end = times[-1] if duration_sec is None else float(duration_sec)
+    if not np.isfinite(end) or end <= times[0] or end > times[-1]:
+        raise ValueError("integration duration must lie within the basis sample range")
+    left = times[:-1][times[:-1] < end]
+    right = np.minimum(times[1:][: left.size], end)
+    midpoint = (left + right) / 2
+    halfwidth = (right - left) / 2
+    offsets = halfwidth / np.sqrt(3.0)
+    spline = CubicSpline(times, basis, axis=0)
+    curvature = np.concatenate(
+        (spline(midpoint - offsets, 2), spline(midpoint + offsets, 2))
+    )
+    weights = np.concatenate((halfwidth, halfwidth))
+    block = curvature.T @ (weights[:, None] * curvature)
+    n_basis = basis.shape[1]
+    result = np.zeros((scales.size * n_basis, scales.size * n_basis))
+    for i, scale in enumerate(scales):
+        sl = slice(i * n_basis, (i + 1) * n_basis)
+        result[sl, sl] = block / scale**2
+    return result
 
 
 class HRFBasis:
@@ -119,7 +182,15 @@ class HRFBasis:
         self.dt = dt
         self.extrapolation = extrapolation
 
-        self.times = np.arange(0, self.duration_sec + dt, dt)
+        if (
+            not np.isfinite(dt)
+            or dt <= 0
+            or not np.isfinite(self.duration_sec)
+            or self.duration_sec <= 0
+        ):
+            raise ValueError("dt and duration_sec must be positive and finite")
+        n_steps = int(np.ceil(np.nextafter(self.duration_sec / dt, -np.inf)))
+        self.times = np.arange(n_steps + 1) * dt
 
         knots = self._create_knots()
 
@@ -304,8 +375,6 @@ def convolve_event_with_basis(
     tr: float,
     n_frames: int,
     basis: HRFBasis,
-    per_condition_normalization: bool = True,
-    per_task_normalization: bool = False,
     slicetime_ref: float = 0.5,
     cols_to_keep: list[str] | None = None,
 ) -> tuple[np.ndarray, list[str]]:
@@ -327,14 +396,6 @@ def convolve_event_with_basis(
 
     basis : HRFBasis
         HRF basis object.
-
-    per_condition_normalization : bool, default=True
-        Whether to normalize (frobenius norm) the convolved regressors for each condition separately. This should be
-        applied to ensure that the model is not biased toward longer conditions with more events. Default is True.
-
-    per_task_normalization : bool, default=False
-        Whether to normalize (frobenius norm) the convolved regressors within each the task. This can be applied to ensure
-        that the model is not biased toward tasks with more conditions. Default is False.
 
     slicetime_ref : float, default=0.5
         Fraction of a TR (0 to 1) at which each volume is considered sampled; frame i is
@@ -396,10 +457,6 @@ def convolve_event_with_basis(
             )[frame_idx]
             * dt
         )
-        # if per_condition_normalization, normalize convolved regressors for each condition separately
-        if per_condition_normalization:
-            convolved /= np.linalg.norm(convolved, ord="fro")
-
         convolved_list.append(convolved)
         labels_list.extend(
             [f"{trial_type}_knot_{i}" for i in range(convolved.shape[1])]
@@ -407,8 +464,4 @@ def convolve_event_with_basis(
 
     # horizontally stack convolved regressors
     convolved_stacked = np.hstack(convolved_list)
-    # if per_task_normalization, normalize convolved regressors within each task
-    if per_task_normalization:
-        convolved_stacked /= np.linalg.norm(convolved_stacked, ord="fro")
-
     return convolved_stacked, labels_list

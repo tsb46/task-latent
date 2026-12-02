@@ -15,6 +15,7 @@ class NuclearNormRegressor:
 
     Solves the optimization problem:
         minimize (1/2)||Y - XB||²_F + (λ₂/2)||B||²_F + λ₁||B||_*
+                 + (λ_s/2) tr(B.T @ S @ B)
 
     where:
         - ||·||_F is the Frobenius norm
@@ -36,6 +37,10 @@ class NuclearNormRegressor:
         L2 (Frobenius) regularization parameter (λ₂). Provides numerical stability
         and additional coefficient shrinkage. A practical default is 10, but it should
         be tuned via cross-validation.
+
+    lambda_smooth : float, default=0
+        Temporal quadratic penalty strength. A positive value requires a
+        symmetric positive-semidefinite matrix S passed to ``fit``.
 
     rank_k : int or None, default=None
         Hard rank constraint. If specified, forces B to have rank exactly K by
@@ -113,6 +118,7 @@ class NuclearNormRegressor:
         max_iter: int = 1000,
         tol: float = 1e-4,
         verbose: int = 0,
+        lambda_smooth: float = 0.0,
     ):
         self.lambda_nuclear = lambda_nuclear
         self.lambda_l2 = lambda_l2
@@ -120,8 +126,43 @@ class NuclearNormRegressor:
         self.max_iter = max_iter
         self.tol = tol
         self.verbose = verbose
+        self.lambda_smooth = lambda_smooth
 
-    def fit(self, X: np.ndarray, Y: np.ndarray) -> "NuclearNormRegressor":
+    def _smoothness(
+        self, matrix: np.ndarray | None, n_features: int
+    ) -> np.ndarray | None:
+        """Validate the common quadratic penalty for either solver."""
+        if not np.isfinite(self.lambda_smooth) or self.lambda_smooth < 0:
+            raise ValueError("lambda_smooth must be finite and nonnegative")
+        if matrix is None:
+            if self.lambda_smooth > 0:
+                raise ValueError(
+                    "smoothness_matrix is required when lambda_smooth is positive"
+                )
+            return None
+        matrix = np.asarray(matrix)
+        if np.iscomplexobj(matrix):
+            raise ValueError("smoothness_matrix must be real")
+        matrix = np.asarray(matrix, dtype=float)
+        if matrix.shape != (n_features, n_features) or not np.isfinite(matrix).all():
+            raise ValueError(
+                "smoothness_matrix must be finite and have shape (n_features, n_features)"
+            )
+        if not np.allclose(matrix, matrix.T, rtol=1e-10, atol=1e-12):
+            raise ValueError("smoothness_matrix must be symmetric")
+        matrix = (matrix + matrix.T) / 2
+        eigenvalues = np.linalg.eigvalsh(matrix)
+        if eigenvalues[0] < -1e-10 * max(1.0, float(np.max(np.abs(eigenvalues)))):
+            raise ValueError("smoothness_matrix must be positive semidefinite")
+        return matrix
+
+    def fit(
+        self,
+        X: np.ndarray,
+        Y: np.ndarray,
+        *,
+        smoothness_matrix: np.ndarray | None = None,
+    ) -> "NuclearNormRegressor":
         """
         Fit the nuclear norm regression model using proximal gradient descent.
 
@@ -132,6 +173,9 @@ class NuclearNormRegressor:
 
         Y : ndarray of shape (T, V)
             Response matrix (targets).
+
+        smoothness_matrix : ndarray of shape (P, P), optional
+            Symmetric positive-semidefinite feature penalty matrix S.
 
         Returns
         -------
@@ -159,14 +203,21 @@ class NuclearNormRegressor:
                 f"rank_k ({self.rank_k}) cannot exceed min(P, V) = {min(P, V)}"
             )
 
-        # Compute Lipschitz constant and step size
-        L = np.linalg.norm(X, ord=2) ** 2 + self.lambda_l2
-        step_size = 1.0 / L
-
         # Precompute the Gram terms once so the inner loop avoids Y - X @ B.
         XtX = X.T @ X
         Xty = X.T @ Y
         XtX_reg = XtX + self.lambda_l2 * np.eye(P, dtype=X.dtype)
+        penalty = self._smoothness(smoothness_matrix, P)
+        if penalty is not None and self.lambda_smooth:
+            XtX_reg = XtX_reg + self.lambda_smooth * penalty
+            L = np.linalg.eigvalsh(XtX_reg)[-1]
+        else:
+            L = np.linalg.norm(X, ord=2) ** 2 + self.lambda_l2
+        if not np.isfinite(L) or L <= 0:
+            raise ValueError(
+                "smooth objective must have a positive finite Lipschitz constant"
+            )
+        step_size = 1.0 / L
 
         # Initialize coefficient matrix with scaled least squares
         B = Xty / L
@@ -243,7 +294,12 @@ class NuclearNormRegressor:
                 data_fit = 0.5 * np.linalg.norm(residual_new, "fro") ** 2
                 l2_penalty = 0.5 * self.lambda_l2 * np.linalg.norm(B_new, "fro") ** 2
                 nuclear_penalty = self.lambda_nuclear * np.sum(s_new)
-                objective = data_fit + l2_penalty + nuclear_penalty
+                smooth_penalty = (
+                    0.5 * self.lambda_smooth * np.sum(B_new * (penalty @ B_new))
+                    if penalty is not None and self.lambda_smooth
+                    else 0.0
+                )
+                objective = data_fit + l2_penalty + nuclear_penalty + smooth_penalty
                 self.loss_history_.append(objective)
             else:
                 objective = np.nan
@@ -516,6 +572,7 @@ class RowSpaceNuclearNormRegressor(NuclearNormRegressor):
     Solves the same problem as :class:`NuclearNormRegressor`:
 
         minimize (1/2)||Y - XB||²_F + (λ₂/2)||B||²_F + λ₁||B||_*
+                 + (λ_s/2) tr(B.T @ S @ B)
 
     Why this is faster
     ------------------
@@ -559,7 +616,13 @@ class RowSpaceNuclearNormRegressor(NuclearNormRegressor):
     >>> Vt = model.Vt_  # (K, V), same meaning as in NuclearNormRegressor
     """
 
-    def fit(self, X: np.ndarray, Y: np.ndarray) -> "RowSpaceNuclearNormRegressor":
+    def fit(
+        self,
+        X: np.ndarray,
+        Y: np.ndarray,
+        *,
+        smoothness_matrix: np.ndarray | None = None,
+    ) -> "RowSpaceNuclearNormRegressor":
         """
         Fit the model using proximal gradient descent in row-space coordinates.
 
@@ -570,6 +633,9 @@ class RowSpaceNuclearNormRegressor(NuclearNormRegressor):
 
         Y : ndarray of shape (T, V)
             Response matrix (targets).
+
+        smoothness_matrix : ndarray of shape (P, P), optional
+            Symmetric positive-semidefinite feature penalty matrix S.
 
         Returns
         -------
@@ -601,10 +667,17 @@ class RowSpaceNuclearNormRegressor(NuclearNormRegressor):
         XtX = X.T @ X  # (P, P)
         Xty = X.T @ Y  # (P, V)  <- the only large product
         XtX_reg = XtX + self.lambda_l2 * np.eye(P, dtype=XtX.dtype)
+        penalty = self._smoothness(smoothness_matrix, P)
+        if penalty is not None and self.lambda_smooth:
+            XtX_reg = XtX_reg + self.lambda_smooth * penalty
 
         # Lipschitz constant of the smooth part: largest eigenvalue of XtX_reg.
         # eigvalsh on the (P, P) Gram matrix avoids an SVD of the (T, P) matrix X.
         L = np.linalg.eigvalsh(XtX_reg)[-1]
+        if not np.isfinite(L) or L <= 0:
+            raise ValueError(
+                "smooth objective must have a positive finite Lipschitz constant"
+            )
         step_size = 1.0 / L
 
         # --- Row-space basis: Xty = Uq @ diag(Sq) @ Qt ---
@@ -682,7 +755,12 @@ class RowSpaceNuclearNormRegressor(NuclearNormRegressor):
                 )
                 l2_penalty = 0.5 * self.lambda_l2 * np.linalg.norm(C_new, "fro") ** 2
                 nuclear_penalty = self.lambda_nuclear * np.sum(s_new)
-                objective = data_fit + l2_penalty + nuclear_penalty
+                smooth_penalty = (
+                    0.5 * self.lambda_smooth * np.sum(C_new * (penalty @ C_new))
+                    if penalty is not None and self.lambda_smooth
+                    else 0.0
+                )
+                objective = data_fit + l2_penalty + nuclear_penalty + smooth_penalty
                 self.loss_history_.append(objective)
             else:
                 objective = np.nan
@@ -741,4 +819,277 @@ class RowSpaceNuclearNormRegressor(NuclearNormRegressor):
             print(f"  Effective rank: {self.get_effective_rank():.2f}")
             print(f"  Top 5 singular values: {s_new[: min(5, len(s_new))]}")
 
+        return self
+
+
+class AdaptiveNuclearNormRegressor(NuclearNormRegressor):
+    r"""Reduced-rank regression with adaptive shrinkage of fitted predictions.
+
+    Solves the prediction-space adaptive nuclear-norm problem
+
+    .. math::
+
+        \min_B \frac12\|Y-XB\|_F^2
+        + \frac{\lambda_2}{2}\|XB\|_F^2
+        + \lambda_1\sum_i w_i\sigma_i(XB),
+
+    where the adaptive weights are estimated from the singular values of the
+    training projection of ``Y`` onto the column space of ``X``. Specifically,
+    ``w_i = (d_1 / max(d_i, epsilon * d_1)) ** gamma``, where ``d_i`` are the
+    projected-response singular values. The weights are nondecreasing, so larger
+    pilot modes receive less shrinkage. Normalizing the weights so ``w_1=1``
+    merely rescales ``lambda_nuclear`` relative to the paper's ``d_i**(-gamma)``
+    convention.
+
+    The fitted prediction matrix has a closed-form adaptive SVD solution. The
+    coefficient matrix is recovered as the minimum-norm solution to ``X B = Z``;
+    consequently, coefficient components in the null space of ``X`` are zero.
+    ``lambda_l2`` regularizes ``XB`` (not ``B``), unlike the parent estimator.
+
+    The public prediction, scoring, rank, and effective-rank methods are
+    inherited. As in the parent class, ``s_``, ``U_``, and ``Vt_`` describe the
+    coefficient matrix. ``prediction_s_`` and ``adaptive_weights_`` expose the
+    fitted-prediction spectrum and the adaptive thresholds' weights.
+
+    Parameters
+    ----------
+    lambda_nuclear : float, default=1e3
+        Strength of the adaptive nuclear penalty.
+    lambda_l2 : float, default=10
+        L2 penalty strength on the fitted prediction matrix ``X @ B``.
+    gamma : float, default=1
+        Nonnegative power controlling adaptivity. ``gamma=0`` gives uniform
+        prediction-space nuclear-norm shrinkage.
+    weight_epsilon : float, default=1e-6
+        Relative floor for pilot singular values, preventing unbounded weights.
+    rank_k : int or None, default=None
+        Optional hard upper bound on the fitted rank.
+    verbose : int, default=0
+        If positive, print fit summaries; if greater than one, include objective.
+    """
+
+    def __init__(
+        self,
+        lambda_nuclear: float = 1e3,
+        lambda_l2: float = 10,
+        gamma: float = 1.0,
+        weight_epsilon: float = 1e-6,
+        rank_k: int | None = None,
+        verbose: int = 0,
+    ):
+        super().__init__(
+            lambda_nuclear=lambda_nuclear,
+            lambda_l2=lambda_l2,
+            rank_k=rank_k,
+            max_iter=1,
+            tol=0.0,
+            verbose=verbose,
+            lambda_smooth=0.0,
+        )
+        self.gamma = gamma
+        self.weight_epsilon = weight_epsilon
+
+    def fit(
+        self,
+        X: np.ndarray,
+        Y: np.ndarray,
+        *,
+        smoothness_matrix: np.ndarray | None = None,
+    ) -> "AdaptiveNuclearNormRegressor":
+        """Fit the adaptive prediction-space model using a thin-SVD solution.
+
+        Parameters
+        ----------
+        X : ndarray of shape (T, P)
+            Design matrix.
+        Y : ndarray of shape (T, V)
+            Response matrix.
+
+        smoothness_matrix : ndarray of shape (P, P), optional
+            Symmetric positive-semidefinite feature penalty matrix S.
+
+        Returns
+        -------
+        self : AdaptiveNuclearNormRegressor
+            Fitted estimator.
+        """
+        if smoothness_matrix is not None:
+            raise ValueError(
+                "smoothness_matrix must be None for AdaptiveNuclearNormRegressor"
+            )
+
+        for name, value in (
+            ("lambda_nuclear", self.lambda_nuclear),
+            ("lambda_l2", self.lambda_l2),
+            ("gamma", self.gamma),
+        ):
+            if not np.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if (
+            not np.isfinite(self.weight_epsilon)
+            or self.weight_epsilon <= 0
+            or self.weight_epsilon > 1
+        ):
+            raise ValueError("weight_epsilon must be finite and in (0, 1]")
+        if self.rank_k is not None and (
+            not isinstance(self.rank_k, (int, np.integer)) or self.rank_k < 1
+        ):
+            raise ValueError("rank_k must be a positive integer or None")
+
+        X = np.asarray(X)
+        Y = np.asarray(Y)
+        if X.ndim != 2 or Y.ndim != 2:
+            raise ValueError("X and Y must be 2-dimensional arrays")
+        if X.shape[0] != Y.shape[0]:
+            raise ValueError(
+                f"X and Y must have same number of samples. "
+                f"Got X: {X.shape[0]}, Y: {Y.shape[0]}"
+            )
+        if min(X.shape, default=0) == 0 or Y.shape[1] == 0:
+            raise ValueError("X and Y must have nonzero samples, features, and outputs")
+        if np.iscomplexobj(X) or np.iscomplexobj(Y):
+            raise ValueError("X and Y must be real-valued")
+        if not np.isfinite(X).all() or not np.isfinite(Y).all():
+            raise ValueError("X and Y must contain only finite values")
+
+        dtype = np.result_type(X.dtype, Y.dtype, np.float32)
+        X = np.asarray(X, dtype=dtype)
+        Y = np.asarray(Y, dtype=dtype)
+        n_samples, n_features = X.shape
+        n_outputs = Y.shape[1]
+        max_rank = min(n_features, n_outputs)
+        if self.rank_k is not None and self.rank_k > max_rank:
+            raise ValueError(
+                f"rank_k ({self.rank_k}) cannot exceed min(P, V) = {max_rank}"
+            )
+
+        # A thin SVD gives an orthonormal basis for col(X) and the minimum-norm
+        # map back to coefficients, without forming the T-by-T projection matrix.
+        Ux, sx, Vtx = scipy.linalg.svd(X, full_matrices=False, lapack_driver="gesdd")
+        if sx.size:
+            rank_tol = sx[0] * max(X.shape) * np.finfo(sx.dtype).eps
+            design_rank = int(np.sum(sx > rank_tol))
+        else:
+            design_rank = 0
+
+        self.loss_history_ = []
+        self.n_iter_ = 1  # Closed-form fit; retained for API compatibility.
+        self.converged_ = True
+
+        if design_rank == 0:
+            self.coef_ = np.zeros((n_features, n_outputs), dtype=dtype)
+            self.U_ = np.zeros((n_features, 0), dtype=dtype)
+            self.s_ = np.zeros(0, dtype=dtype)
+            self.Vt_ = np.zeros((0, n_outputs), dtype=dtype)
+            self.pilot_s_ = np.zeros(0, dtype=dtype)
+            self.adaptive_weights_ = np.zeros(0, dtype=dtype)
+            self.prediction_s_ = np.zeros(0, dtype=dtype)
+            self.prediction_U_ = np.zeros((n_samples, 0), dtype=dtype)
+            self.prediction_Vt_ = np.zeros((0, n_outputs), dtype=dtype)
+            objective = (
+                0.5 * float(np.sum(Y.astype(np.float64) ** 2))
+                if self.verbose > 1
+                else np.nan
+            )
+        else:
+            Q = Ux[:, :design_rank]
+            design_singular_values = sx[:design_rank]
+            design_vt = Vtx[:design_rank, :]
+
+            # SVD of Q.T @ Y equals the nonzero spectrum of P_X @ Y.
+            projected_y = Q.T @ Y
+            Uy, pilot_s, Vty = scipy.linalg.svd(
+                projected_y, full_matrices=False, lapack_driver="gesdd"
+            )
+            if pilot_s.size and pilot_s[0] > 0:
+                pilot_tol = (
+                    pilot_s[0] * max(projected_y.shape) * np.finfo(pilot_s.dtype).eps
+                )
+                signal_rank = int(np.sum(pilot_s > pilot_tol))
+            else:
+                signal_rank = 0
+
+            pilot_s = pilot_s[:signal_rank]
+            Uy = Uy[:, :signal_rank]
+            Vty = Vty[:signal_rank, :]
+            if self.rank_k is not None:
+                signal_rank = min(signal_rank, self.rank_k)
+                pilot_s = pilot_s[:signal_rank]
+                Uy = Uy[:, :signal_rank]
+                Vty = Vty[:signal_rank, :]
+
+            self.pilot_s_ = pilot_s.copy()
+            if signal_rank:
+                relative_floor = self.weight_epsilon * pilot_s[0]
+                self.adaptive_weights_ = (
+                    pilot_s[0] / np.maximum(pilot_s, relative_floor)
+                ) ** self.gamma
+                self.prediction_s_ = np.maximum(
+                    pilot_s - self.lambda_nuclear * self.adaptive_weights_, 0
+                ) / (1.0 + self.lambda_l2)
+                active = self.prediction_s_ > 0
+                prediction_s = self.prediction_s_[active]
+                Uy_active = Uy[:, active]
+                Vty_active = Vty[active, :]
+
+                if prediction_s.size:
+                    # B = A diag(prediction_s) Vt. A has full column rank;
+                    # QR plus a small SVD yields the exact coefficient SVD.
+                    A = (design_vt.T / design_singular_values[None, :]) @ Uy_active
+                    Qa, Ra = np.linalg.qr(A, mode="reduced")
+                    small = Ra * prediction_s[None, :]
+                    Ua, coefficient_s, Vta = scipy.linalg.svd(
+                        small, full_matrices=False, lapack_driver="gesdd"
+                    )
+                    self.U_ = Qa @ Ua
+                    self.s_ = coefficient_s
+                    self.Vt_ = Vta @ Vty_active
+                    self.coef_ = (self.U_ * self.s_) @ self.Vt_
+                    self.prediction_U_ = Q @ Uy_active
+                    self.prediction_Vt_ = Vty_active
+                else:
+                    self.U_ = np.zeros((n_features, 0), dtype=dtype)
+                    self.s_ = np.zeros(0, dtype=dtype)
+                    self.Vt_ = np.zeros((0, n_outputs), dtype=dtype)
+                    self.coef_ = np.zeros((n_features, n_outputs), dtype=dtype)
+                    self.prediction_U_ = np.zeros((n_samples, 0), dtype=dtype)
+                    self.prediction_Vt_ = np.zeros((0, n_outputs), dtype=dtype)
+            else:
+                self.adaptive_weights_ = np.zeros(0, dtype=dtype)
+                self.prediction_s_ = np.zeros(0, dtype=dtype)
+                self.U_ = np.zeros((n_features, 0), dtype=dtype)
+                self.s_ = np.zeros(0, dtype=dtype)
+                self.Vt_ = np.zeros((0, n_outputs), dtype=dtype)
+                self.coef_ = np.zeros((n_features, n_outputs), dtype=dtype)
+                self.prediction_U_ = np.zeros((n_samples, 0), dtype=dtype)
+                self.prediction_Vt_ = np.zeros((0, n_outputs), dtype=dtype)
+
+            if self.verbose > 1:
+                residual = Y - X @ self.coef_
+                prediction_norm_sq = float(
+                    np.sum(self.prediction_s_.astype(np.float64) ** 2)
+                )
+                nuclear_penalty = float(
+                    self.lambda_nuclear
+                    * np.dot(self.adaptive_weights_, self.prediction_s_)
+                )
+                objective = (
+                    0.5 * float(np.sum(residual.astype(np.float64) ** 2))
+                    + 0.5 * self.lambda_l2 * prediction_norm_sq
+                    + nuclear_penalty
+                )
+            else:
+                objective = np.nan
+
+        self.objective_ = objective
+        self.loss_history_.append(objective)
+        if self.verbose > 0:
+            self.singular_value_history_ = [self.s_.copy()]
+            print("Fitted adaptive prediction-space nuclear norm regression.")
+            print(f"  Design rank: {design_rank}")
+            print(f"  Rank: {self.get_rank()}")
+            print(f"  Effective rank: {self.get_effective_rank():.2f}")
+            print(f"  Adaptive gamma: {self.gamma:g}")
+            if self.verbose > 1:
+                print(f"  Objective: {objective:.6e}")
         return self
