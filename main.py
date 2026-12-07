@@ -3,6 +3,7 @@
 import argparse
 import pickle
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -15,7 +16,6 @@ from task_latent.model.basis import (
 )
 from task_latent.model.nn_regression import (
     RowSpaceNuclearNormRegressor,
-    AdaptiveNuclearNormRegressor,
 )
 from task_latent.model.regression_diagnostics import (
     build_scoring_masks,
@@ -49,7 +49,10 @@ def predict_condition_responses(
 
 
 def build_run_designs(
-    data: Dataset, hrf_basis: HRFBasis, normalize_condition_groups: bool = True
+    data: Dataset,
+    hrf_basis: HRFBasis,
+    normalize_condition_groups: bool = True,
+    regressor_type: Literal["duration", "onset"] = "duration",
 ) -> tuple[
     dict[int, np.ndarray], list[tuple[str, str, int]], dict[tuple[str, str], float]
 ]:
@@ -60,7 +63,10 @@ def build_run_designs(
     blocks and unit scales. Returned scales always describe the divisors
     actually applied, so they can be used to recover raw-design coefficients.
     Pooled rather than run-specific scales preserve shared coefficients.
+    ``regressor_type`` selects duration boxcars or unit-area onset impulses.
     """
+    if regressor_type not in ("duration", "onset"):
+        raise ValueError("regressor_type must be 'duration' or 'onset'")
     if len(data.scan_metadata) != len(data.events) or len(data.events) != len(
         data.fmri
     ):
@@ -111,6 +117,7 @@ def build_run_designs(
                     basis=hrf_basis,
                     n_frames=metadata.n_frames,
                     slicetime_ref=SLICE_TIMING_REF,
+                    regressor_type=regressor_type,
                 )
                 if not np.isfinite(block).all():
                     raise ValueError(
@@ -155,7 +162,10 @@ def main(args: argparse.Namespace) -> None:
     hrf_basis.create()
 
     X_runs, feature_labels, condition_scales = build_run_designs(
-        data, hrf_basis, normalize_condition_groups=True
+        data,
+        hrf_basis,
+        normalize_condition_groups=True,
+        regressor_type=args.regressor_type,
     )
     if not X_runs or not feature_labels:
         raise ValueError("No modeled task events were found")
@@ -165,23 +175,23 @@ def main(args: argparse.Namespace) -> None:
     del X_runs
     Y = np.vstack(data.fmri)
 
-    # model = RowSpaceNuclearNormRegressor(
-    #     lambda_nuclear=args.lambda_nuclear,
-    #     lambda_l2=args.lambda_l2,
-    #     lambda_smooth=args.lambda_smooth,
-    #     rank_k=args.rank_k,
-    #     max_iter=args.max_iter,
-    #     tol=args.tol,
-    #     verbose=args.verbose,
-    # )
-
-    model = AdaptiveNuclearNormRegressor(
+    model = RowSpaceNuclearNormRegressor(
         lambda_nuclear=args.lambda_nuclear,
         lambda_l2=args.lambda_l2,
-        gamma=2.0,
+        lambda_smooth=args.lambda_smooth,
         rank_k=args.rank_k,
+        max_iter=args.max_iter,
+        tol=args.tol,
         verbose=args.verbose,
     )
+
+    # model = AdaptiveNuclearNormRegressor(
+    #     lambda_nuclear=args.lambda_nuclear,
+    #     lambda_l2=args.lambda_l2,
+    #     gamma=2.0,
+    #     rank_k=args.rank_k,
+    #     verbose=args.verbose,
+    # )
     if args.lambda_smooth:
         scales = [condition_scales[pair] for pair in condition_scales]
         penalty = build_smoothness_matrix(
@@ -197,6 +207,7 @@ def main(args: argparse.Namespace) -> None:
     model.feature_labels_ = feature_labels  # type: ignore[attr-defined]
     model.condition_scales_ = condition_scales  # type: ignore[attr-defined]
     model.hrf_basis_ = hrf_basis  # type: ignore[attr-defined]
+    model.regressor_type_ = args.regressor_type  # type: ignore[attr-defined]
 
     # in-sample scores: the model is fit on every run
     scores = model.score_detailed(X, Y)
@@ -215,6 +226,7 @@ def main(args: argparse.Namespace) -> None:
         "lambda_nuclear": args.lambda_nuclear,
         "lambda_l2": args.lambda_l2,
         "lambda_smooth": args.lambda_smooth,
+        "regressor_type": args.regressor_type,
         "rank_k": args.rank_k,
         "max_iter": args.max_iter,
         "tol": args.tol,
@@ -304,6 +316,13 @@ def build_parser():
     )
     parser.add_argument(
         "-v", "--verbose", type=int, default=1, help="Verbosity level (default: 1)"
+    )
+    parser.add_argument(
+        "--regressor-type",
+        "--regressor_type",
+        choices=("duration", "onset"),
+        default="duration",
+        help="Use full event durations or unit-area onset impulses (default: duration)",
     )
     parser.add_argument(
         "--lambda_nuclear",

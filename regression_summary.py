@@ -137,12 +137,25 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     data = DataLoader(args.dataset, args.subject).load(normalize=True)
     if not data.fmri:
         raise ValueError("No fMRI runs were found")
-    X_by_run, reloaded_labels, computed_scales = build_run_designs(
-        data, hrf_basis, normalize_condition_groups=True
+    X_by_run, reloaded_labels, _ = build_run_designs(
+        data, hrf_basis, normalize_condition_groups=False,
+        regressor_type=getattr(model, "regressor_type_", "duration"),
     )
     if list(feature_labels) != reloaded_labels:
         raise ValueError("Reloaded design feature labels do not match the saved model")
-    saved_scales = getattr(model, "condition_scales_", computed_scales)
+    saved_scales = getattr(model, "condition_scales_", None)
+    if saved_scales is None:
+        # Older models used pooled design normalization without storing scales.
+        saved_scales = {}
+        for task, condition, _ in feature_labels:
+            pair = (task, condition)
+            if pair not in saved_scales:
+                columns = [
+                    i for i, label in enumerate(feature_labels) if label[:2] == pair
+                ]
+                saved_scales[pair] = np.sqrt(
+                    sum(np.sum(design[:, columns] ** 2) for design in X_by_run.values())
+                )
     expected_pairs = {(task, condition) for task, condition, _ in feature_labels}
     if set(saved_scales) != expected_pairs:
         raise ValueError("Saved condition scales do not match the model feature labels")

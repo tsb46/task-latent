@@ -1,6 +1,7 @@
 """Synthetic tests for leakage-free smoothing cross-validation."""
 
 import inspect
+import pickle
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,8 @@ import pandas as pd
 
 import task_latent.model.basis as basis_module
 import tune_lambda
+from main import build_run_designs
+from task_latent.dataset.loader import Dataset, ScanMetadata
 from task_latent.model.nn_regression import RowSpaceNuclearNormRegressor
 from task_latent.model.regression_diagnostics import lambda_sweep
 
@@ -372,10 +375,107 @@ class SmoothingCVTests(unittest.TestCase):
                 cls.return_value.create.return_value = fake_basis
                 report = tune_lambda.run(args)
             self.assertFalse(designs.call_args.kwargs["normalize_condition_groups"])
+            self.assertEqual(designs.call_args.kwargs["regressor_type"], "duration")
+            self.assertEqual(report["provenance"]["regressor_type"], "duration")
             self.assertEqual(report["provenance"]["lambda_smooth_grid"], [0.0, 3.0])
             self.assertIn("training runs", report["provenance"]["design_normalization"])
             self.assertIn("lambda_smooth", report["best_parameters"])
             self.assertTrue(out.exists())
+
+    def test_cli_regressor_types_construct_real_designs(self):
+        rng = np.random.default_rng(42)
+        events = [
+            pd.DataFrame(
+                {
+                    "task": ["task", "task"],
+                    "trial_type": ["a", "a"],
+                    "onset": [2.0, 20.0],
+                    "duration": [4.0, 4.0],
+                }
+            )
+            for _ in range(2)
+        ]
+        data = Dataset(
+            fmri=[rng.normal(size=(45, 2)) for _ in events],
+            events=events,
+            scan_metadata=[
+                ScanMetadata(
+                    label="task",
+                    conditions=["a"],
+                    tr=1.0,
+                    n_frames=45,
+                    session="s",
+                    run=str(i),
+                    scan_index=i,
+                    condition_onset_offsets={},
+                )
+                for i in range(2)
+            ],
+            task_conditions=["a"],
+            subject="01",
+            normalize=True,
+        )
+        seen_designs = {}
+        for kind in ("duration", "onset"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "report.pkl"
+                args = tune_lambda.build_parser().parse_args(
+                    [
+                        "-s",
+                        "01",
+                        "-d",
+                        "language",
+                        "--lambda-nuclear",
+                        "0",
+                        "--lambda-l2",
+                        "0.5",
+                        "--n-splits",
+                        "2",
+                        "--regressor_type",
+                        kind,
+                        "--out",
+                        str(path),
+                    ]
+                )
+                with (
+                    patch.object(tune_lambda, "DataLoader") as loader,
+                    patch.object(
+                        tune_lambda, "lambda_sweep", wraps=lambda_sweep
+                    ) as sweep,
+                ):
+                    loader.return_value.load.return_value = data
+                    report = tune_lambda.run(args)
+                self.assertEqual(report["provenance"]["regressor_type"], kind)
+                with path.open("rb") as stream:
+                    self.assertEqual(
+                        pickle.load(stream)["provenance"]["regressor_type"], kind
+                    )
+                self.assertTrue(sweep.call_args.kwargs["normalize_training_designs"])
+                raw_designs = sweep.call_args.args[0]
+                seen_designs[kind] = raw_designs[0]
+                basis = tune_lambda.HRFBasis(
+                    duration_sec=30.0,
+                    knots_per_sec=0.25,
+                    knot_spacing="uniform",
+                    basis_type="cr",
+                    zero_at_onset=True,
+                ).create()
+                expected, _, _ = build_run_designs(
+                    data, basis, normalize_condition_groups=False, regressor_type=kind
+                )
+                for index, design in enumerate(raw_designs):
+                    np.testing.assert_allclose(design, expected[index])
+                for fold in report["lambda_sweep"]["results"][0]["folds"]:
+                    self.assertEqual(fold["status"], "scored")
+                    scale = np.linalg.norm(
+                        np.vstack([raw_designs[i] for i in fold["train"]])
+                    )
+                    self.assertAlmostEqual(
+                        fold["training_scales"][("task", "a")], scale
+                    )
+        self.assertGreater(
+            np.linalg.norm(seen_designs["onset"] - seen_designs["duration"]), 1.0
+        )
 
 
 if __name__ == "__main__":

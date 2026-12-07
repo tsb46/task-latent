@@ -58,6 +58,13 @@ def build_parser() -> argparse.ArgumentParser:
         "-d", "--dataset", required=True, choices=("multitask", "language")
     )
     parser.add_argument(
+        "--regressor-type",
+        "--regressor_type",
+        choices=("duration", "onset"),
+        default="duration",
+        help="Use full event durations or unit-area onset impulses",
+    )
+    parser.add_argument(
         "--lambda-nuclear",
         "--lambda_nuclear",
         required=True,
@@ -289,13 +296,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("No fMRI runs were found")
     basis = HRFBasis(
         duration_sec=30.0,
-        knots_per_sec=0.25,
+        knots_per_sec=0.5,
         knot_spacing="uniform",
         basis_type="cr",
         zero_at_onset=True,
     ).create()
     X_by_run, feature_labels, _ = build_run_designs(
-        data, basis, normalize_condition_groups=False
+        data,
+        basis,
+        normalize_condition_groups=False,
+        regressor_type=args.regressor_type,
     )
     if not X_by_run or not feature_labels:
         raise ValueError("No modeled task events were found")
@@ -350,6 +360,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "subject": args.subject,
             "dataset": args.dataset,
             "normalize": True,
+            "regressor_type": args.regressor_type,
             "python_version": platform.python_version(),
             "numpy_version": np.__version__,
             "lambda_nuclear_grid": list(args.lambda_nuclear),

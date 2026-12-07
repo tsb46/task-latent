@@ -377,16 +377,17 @@ def convolve_event_with_basis(
     basis: HRFBasis,
     slicetime_ref: float = 0.5,
     cols_to_keep: list[str] | None = None,
+    regressor_type: Literal["duration", "onset"] = "duration",
 ) -> tuple[np.ndarray, list[str]]:
     """
     Convolve a stimulus time course with an HRF basis. Takes a BIDS-formatted
-    event dataframe with columns ["onset", "duration", "amplitude"] and returns a
+    event dataframe with columns ["onset", "duration", "trial_type"] and returns a
     time-by-basis design matrix.
 
     Parameters
     ----------
     event_df : pd.DataFrame
-        DataFrame containing event information with columns ["onset", "duration", "amplitude"].
+        DataFrame containing event information with columns ["onset", "duration", "trial_type"].
 
     tr : float
         fMRI repetition time in seconds.
@@ -403,6 +404,10 @@ def convolve_event_with_basis(
         the middle of the TR (fMRIPrep default).
     cols_to_keep : list[str] or None, default=None
         List of columns to keep from the event dataframe. If None, all columns are kept.
+    regressor_type : {"duration", "onset"}, default="duration"
+        Use full-duration boxcars or unit-area impulses at event onsets.
+        In duration mode, zero-duration events retain the historical one-sample
+        boxcar convention, with area ``basis.dt``. Amplitudes are not used.
 
     Returns
     -------
@@ -412,6 +417,8 @@ def convolve_event_with_basis(
     # enure basis is created
     if not hasattr(basis, "basis"):
         raise RuntimeError("Call basis.create() before convolve_event_with_basis().")
+    if regressor_type not in ("duration", "onset"):
+        raise ValueError("regressor_type must be 'duration' or 'onset'")
     available = sorted(event_df["trial_type"].unique().tolist())
     if cols_to_keep is None:
         trial_names = available
@@ -438,23 +445,33 @@ def convolve_event_with_basis(
         # Build the stimulus at the basis resolution so events shorter than a TR
         # (or off the TR grid) are not lost to aliasing.
         onset_idx = np.rint(cond_events["onset"].to_numpy() / dt).astype(int)
-        offset_idx = np.rint(
-            (cond_events["onset"] + cond_events["duration"]).to_numpy() / dt
-        ).astype(int)
-        # impulse events get a one-sample width
-        offset_idx = np.maximum(offset_idx, onset_idx + 1)
-        steps = np.zeros(n_hr + 1)
-        np.add.at(steps, np.clip(onset_idx, 0, n_hr), 1.0)
-        np.add.at(steps, np.clip(offset_idx, 0, n_hr), -1.0)
-        boxcar_hr = np.cumsum(steps)[:n_hr]
+        if regressor_type == "onset":
+            # Pad for pre-scan onsets whose response extends into the scan.
+            n_pre = min(max(0, -int(onset_idx.min())), basis.basis.shape[0] - 1)
+            stimulus = np.zeros(n_hr + n_pre)
+            indices = onset_idx + n_pre
+            valid = (indices >= 0) & (indices < stimulus.size)
+            np.add.at(stimulus, indices[valid], 1.0 / dt)
+            sample_idx = frame_idx + n_pre
+        else:
+            offset_idx = np.rint(
+                (cond_events["onset"] + cond_events["duration"]).to_numpy() / dt
+            ).astype(int)
+            # Zero-duration events retain a one-sample boxcar.
+            offset_idx = np.maximum(offset_idx, onset_idx + 1)
+            steps = np.zeros(n_hr + 1)
+            np.add.at(steps, np.clip(onset_idx, 0, n_hr), 1.0)
+            np.add.at(steps, np.clip(offset_idx, 0, n_hr), -1.0)
+            stimulus = np.cumsum(steps)[:n_hr]
+            sample_idx = frame_idx
 
         convolved = (
             np.column_stack(
                 [
-                    fftconvolve(boxcar_hr, basis.basis[:, k])[:n_hr]
+                    fftconvolve(stimulus, basis.basis[:, k])[: stimulus.size]
                     for k in range(basis.basis.shape[1])
                 ]
-            )[frame_idx]
+            )[sample_idx]
             * dt
         )
         convolved_list.append(convolved)
