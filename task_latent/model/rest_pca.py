@@ -1,4 +1,4 @@
-"""Pooled, voxel-centered spatial PCA for independent rest runs."""
+"""Pooled, voxel-centered spatial PCA for rest runs."""
 
 import warnings
 
