@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from bids import BIDSLayout, BIDSLayoutIndexer
+from bids.layout import Query
 
 from task_latent.constants import (
     LANGUAGE_DERIVATIVES_DIR,
@@ -244,6 +245,8 @@ class FileMapper:
         session: str,
         task: str,
         run: str | None = None,
+        *,
+        exact_run: bool = False,
     ) -> list[str]:
         """
         Get the event files for a specific session and task.
@@ -256,6 +259,9 @@ class FileMapper:
             The task identifier.
         run : str, optional
             The run identifier. If provided, only files for this run will be returned.
+        exact_run : bool, optional
+            If True and run is None, only return events without a run entity.
+            Otherwise a None run returns events for all runs.
 
         Returns
         -------
@@ -263,7 +269,7 @@ class FileMapper:
             List of event file paths.
         """
         # .get() doesn't return files if run is None, so we handle both cases
-        if run is None:
+        if run is None and not exact_run:
             bids_files = self.layout.get(
                 scope="raw",
                 subject=self.subject,
@@ -280,7 +286,7 @@ class FileMapper:
                 task=task,
                 suffix="events",
                 extension=".tsv",
-                run=run,
+                run=Query.NONE if run is None else run,
             )
         filenames = [f.path for f in bids_files]
 
@@ -436,8 +442,16 @@ class FileMapper:
                     subject=self.subject,
                     session=session,
                     task=task,
+                    suffix="bold",
+                    desc="preprocfinal",
+                    extension=".nii.gz",
                 )
-                found_file_ents = [f.get_entities() for f in found_files]
-                # get runs for this session and task
-                unique_runs = {f.get("run") for f in found_file_ents}
-                self.tasks_iter[task][session] = list(unique_runs)
+                if not found_files:
+                    continue
+                runs = [f.get_entities().get("run") for f in found_files]
+                if None in runs and len(runs) != 1:
+                    raise ValueError(
+                        f"Ambiguous runless preprocfinal BOLD files for subject "
+                        f"'{self.subject}', session '{session}', task '{task}'."
+                    )
+                self.tasks_iter[task][session] = sorted(set(runs), key=str)

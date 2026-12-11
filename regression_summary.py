@@ -1,9 +1,8 @@
-"""Summarize rank, spectrum, and fit quality of a saved nuclear-norm model."""
+"""Summarize a saved independent-subspace model without refitting it."""
 
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import pickle
 import platform
@@ -12,260 +11,184 @@ from typing import Any
 
 import numpy as np
 
-from main import build_run_designs
-from task_latent.dataset.loader import DataLoader
-from task_latent.model.regression_diagnostics import (
-    build_scoring_masks,
-    coefficient_spectrum,
-    component_hemodynamic_responses,
-    score_scoring_masks,
-)
-
-
-def positive_int(value: str) -> int:
-    """Parse a positive integer command-line value."""
-    number = int(value)
-    if number <= 0:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return number
+# Large voxel maps and loadings belong in the pickle, not expanded JSON.
+JSON_MAX_ARRAY_ELEMENTS = 4096
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the nuclear-model summary parser."""
     parser = argparse.ArgumentParser(
-        description="Summarize the spectrum and in-sample fit of a saved nuclear-norm model.",
+        description="Summarize coefficient diagnostics from a saved subspace model.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
-        "--model", required=True, type=Path, help="Saved fitted model pickle"
+        "--model", type=Path, required=True, help="Saved fitted model pickle"
     )
-    parser.add_argument("--dataset", required=True, choices=("multitask", "language"))
-    parser.add_argument(
-        "--subject", required=True, help="Subject used to reload responses"
-    )
-    parser.add_argument("--voxel-batch-size", type=positive_int, default=2048)
     parser.add_argument(
         "--out", type=Path, required=True, help="New pickle report path"
     )
-    parser.add_argument("--csv", type=Path, help="Optional singular-spectrum CSV path")
-    parser.add_argument("--json", type=Path, help="Optional JSON report path")
-    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--json", type=Path, help="Optional compact JSON report path")
+    parser.add_argument(
+        "--dataset",
+        choices=("multitask", "language"),
+        help="Check or supply missing model dataset metadata",
+    )
+    parser.add_argument(
+        "--subject", help="Check or supply missing model subject metadata"
+    )
     return parser
 
 
-def serialize_report(report: Any) -> Any:
-    """Convert NumPy values and non-finite floats to JSON-compatible values."""
-    if isinstance(report, dict):
-        return {str(key): serialize_report(value) for key, value in report.items()}
-    if isinstance(report, (list, tuple)):
-        return [serialize_report(value) for value in report]
-    if isinstance(report, np.ndarray):
-        return serialize_report(report.tolist())
-    if isinstance(report, (np.bool_, np.integer)):
-        return report.item()
-    if isinstance(report, (np.floating, float)):
-        number = float(report)
-        return number if np.isfinite(number) else None
-    return report
+def serialize_report(value: Any) -> Any:
+    """Produce strict JSON, replacing large arrays/sequences with descriptors.
+
+    The pickle remains the authoritative source for omitted maps and loadings.
+    """
+    if isinstance(value, np.ndarray):
+        if value.size > JSON_MAX_ARRAY_ELEMENTS:
+            return {
+                "omitted": True,
+                "shape": list(value.shape),
+                "dtype": str(value.dtype),
+                "reason": "large array; see pickle report",
+            }
+        return serialize_report(value.tolist())
+    if isinstance(value, np.generic):
+        return serialize_report(value.item())
+    if isinstance(value, dict):
+        return {str(key): serialize_report(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        if len(value) > JSON_MAX_ARRAY_ELEMENTS:
+            return {
+                "omitted": True,
+                "length": len(value),
+                "reason": "large sequence; see pickle report",
+            }
+        return [serialize_report(item) for item in value]
+    if isinstance(value, float):
+        return value if np.isfinite(value) else None
+    if isinstance(value, Path):
+        return str(value)
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    raise TypeError(f"Cannot serialize {type(value).__name__} to JSON")
 
 
-def _check_output(path: Path, label: str) -> None:
+def _check_output(path: Path) -> None:
     if path.exists() or path.is_symlink():
-        raise FileExistsError(f"{label} already exists: {path}")
+        raise FileExistsError(f"Output already exists: {path}")
     if not path.parent.is_dir():
-        raise ValueError(f"{label} parent directory does not exist")
+        raise ValueError(f"Output parent directory does not exist: {path.parent}")
 
 
-def _score_model(
-    model: Any, X: np.ndarray, Y: np.ndarray, batch_size: int
-) -> dict[str, Any]:
-    """Return compact in-sample voxel R² summaries using the fitted coefficients."""
-    n_voxels = Y.shape[1]
-    scores = np.empty(n_voxels)
-    for start in range(0, n_voxels, batch_size):
-        sl = slice(start, min(n_voxels, start + batch_size))
-        y = Y[:, sl]
-        prediction = X @ np.asarray(model.coef_)[:, sl]
-        scores[sl] = model._r2_raw(y, prediction)
-    finite = scores[np.isfinite(scores)]
-    return {
-        "r2_mean": float(finite.mean()) if finite.size else float("nan"),
-        "r2_valid_voxels": int(finite.size),
-        "r2_voxel_percentiles": {
-            str(percentile): float(value)
-            for percentile, value in zip(
-                (5, 25, 50, 75, 90, 95, 99),
-                np.percentile(finite, (5, 25, 50, 75, 90, 95, 99))
-                if finite.size
-                else [np.nan] * 7,
-            )
-        },
-    }
+def _metadata(model: Any, name: str, supplied: str | None) -> Any:
+    saved = getattr(model, name + "_", None)
+    if saved is not None and supplied is not None and str(saved) != supplied:
+        raise ValueError(f"{name} does not match the saved model metadata")
+    return saved if saved is not None else supplied
+
+
+def _print_diagnostics(values: dict[str, Any], prefix: str = "") -> None:
+    """Print scalar metrics and small vectors without dumping voxel maps."""
+    for key, value in values.items():
+        name = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(value, dict):
+            _print_diagnostics(value, name)
+        elif isinstance(value, np.ndarray):
+            if value.ndim <= 1 and value.size <= 20:
+                print(f"  {name}: {np.array2string(value, precision=5)}")
+            else:
+                print(f"  {name}: array shape={value.shape}, dtype={value.dtype}")
+        elif isinstance(value, (list, tuple)):
+            if len(value) <= 20 and all(np.isscalar(item) for item in value):
+                print(f"  {name}: {value}")
+            else:
+                print(f"  {name}: sequence length={len(value)}")
+        else:
+            print(f"  {name}: {value}")
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    """Reload the fitted subject data and save nuclear-norm diagnostics."""
-    output_paths = [
-        path for path in (args.out, args.csv, args.json) if path is not None
-    ]
-    if len({path.resolve() for path in output_paths}) != len(output_paths):
+    """Load a fitted model and save its collaborator-provided diagnostics."""
+    paths = [path for path in (args.out, args.json) if path is not None]
+    if len({path.resolve() for path in paths}) != len(paths):
         raise ValueError("Report output paths must be distinct")
-    _check_output(args.out, "Output")
-    for optional in (args.csv, args.json):
-        if optional is not None:
-            _check_output(optional, "Optional output")
-    if args.model.resolve() in {
-        args.out.resolve(),
-        *(path.resolve() for path in (args.csv, args.json) if path is not None),
-    }:
+    if args.model.resolve() in {path.resolve() for path in paths}:
         raise ValueError("An output path cannot replace the saved model")
+    for path in paths:
+        _check_output(path)
 
+    # Unpickling requires the exact model class and its module to be installed.
     with args.model.open("rb") as stream:
         model = pickle.load(stream)
-    if not hasattr(model, "coef_") or not hasattr(model, "s_"):
-        raise ValueError("Saved object is not a fitted nuclear-norm model")
+    if not hasattr(model, "coef_") or model.coef_ is None:
+        raise ValueError("Saved object has no fitted coef_")
     coef = np.asarray(model.coef_)
-    if coef.ndim != 2 or coef.shape[0] == 0 or coef.shape[1] == 0:
+    if coef.ndim != 2 or not all(coef.shape):
         raise ValueError("Saved model coef_ must be a nonempty 2D array")
-    feature_labels = getattr(model, "feature_labels_", None)
-    hrf_basis = getattr(model, "hrf_basis_", None)
-    if feature_labels is None or hrf_basis is None:
-        raise ValueError(
-            "Saved model must contain feature_labels_ and hrf_basis_ metadata"
-        )
+    labels = getattr(model, "feature_labels_", None)
+    if labels is not None and len(labels) != coef.shape[0]:
+        raise ValueError("Saved feature_labels_ do not match coef_ rows")
 
-    data = DataLoader(args.dataset, args.subject).load(normalize=True)
-    if not data.fmri:
-        raise ValueError("No fMRI runs were found")
-    X_by_run, reloaded_labels, computed_scales = build_run_designs(
-        data, hrf_basis, normalize_condition_groups=True
-    )
-    if list(feature_labels) != reloaded_labels:
-        raise ValueError("Reloaded design feature labels do not match the saved model")
-    saved_scales = getattr(model, "condition_scales_", computed_scales)
-    expected_pairs = {(task, condition) for task, condition, _ in feature_labels}
-    if set(saved_scales) != expected_pairs:
-        raise ValueError("Saved condition scales do not match the model feature labels")
-    for pair, scale in saved_scales.items():
-        if not np.isfinite(scale) or scale <= 0:
-            raise ValueError(
-                f"Saved condition scale for {pair} must be finite and positive"
-            )
-        columns = [
-            index
-            for index, (task, condition, _) in enumerate(feature_labels)
-            if (task, condition) == pair
-        ]
-        for design in X_by_run.values():
-            design[:, columns] /= scale
-    X = np.vstack([X_by_run[index] for index in sorted(X_by_run)])
-    if X.shape[1] != coef.shape[0]:
-        raise ValueError(
-            "Reloaded design feature count does not match model coefficients"
-        )
-    if any(run.shape[1] != coef.shape[1] for run in data.fmri):
-        raise ValueError("Reloaded voxel count does not match the saved model")
-    Y = np.vstack(data.fmri)
+    try:
+        from task_latent.model.regression_diagnostics import coefficient_diagnostics
+    except ImportError as exc:
+        raise ImportError(
+            "The independent-subspace coefficient_diagnostics implementation is "
+            "not available; install the collaborator's updated model and diagnostics modules."
+        ) from exc
+    diagnostics = coefficient_diagnostics(model)
+    if not isinstance(diagnostics, dict):
+        raise TypeError("coefficient_diagnostics(model) must return a dictionary")
 
-    spectrum = coefficient_spectrum(model)
-    component_responses = component_hemodynamic_responses(
-        model,
-        feature_labels=feature_labels,
-        basis=hrf_basis.basis,
-        times=hrf_basis.times,
-    )
-    fit = _score_model(model, X, Y, args.voxel_batch_size)
-    scoring_masks = build_scoring_masks(data)
-    r2_by_window, r2_voxel_by_window = score_scoring_masks(
-        model, X, Y, scoring_masks, args.voxel_batch_size
-    )
-    frames_by_window = {
-        label: int(np.count_nonzero(mask)) for label, mask in scoring_masks.items()
-    }
+    q = getattr(model, "Q", None)
     report = {
-        "model": str(args.model),
-        "dataset": args.dataset,
-        "subject": args.subject,
+        "model_path": str(args.model),
+        "dataset": _metadata(model, "dataset", args.dataset),
+        "subject": _metadata(model, "subject", args.subject),
         "python_version": platform.python_version(),
         "numpy_version": np.__version__,
-        "n_frames": int(X.shape[0]),
-        "n_features": int(X.shape[1]),
-        "n_voxels": int(Y.shape[1]),
+        "n_features": coef.shape[0],
+        "n_voxels": coef.shape[1],
         "parameters": {
-            name: getattr(model, name, None)
-            for name in ("lambda_nuclear", "lambda_l2", "rank_k", "max_iter", "tol")
+            "model": getattr(model, "model", None),
+            "alpha": getattr(model, "alpha", None),
+            "Q_shape": None if q is None else np.shape(q),
         },
-        "spectrum": spectrum,
-        "component_hemodynamic_responses": component_responses,
-        "fit": {
-            **fit,
-            "r2_by_task_condition": r2_by_window,
-            "r2_voxel_by_task_condition": r2_voxel_by_window,
-            "n_frames_by_task_condition": frames_by_window,
-            "task_condition_scoring_note": (
-                "Metadata-window scores are computed independently. Windows can "
-                "overlap; they are first-to-last-event approximations and do not "
-                "isolate HRF-lagged task contributions. Loader labels represent "
-                "task windows for multitask data and trial-type windows for language data."
-            ),
-        },
-        "fit_scope": "in-sample; model refit diagnostics are not held-out estimates",
+        "feature_labels": labels,
+        "scales": getattr(model, "scales_", None),
+        "diagnostics": diagnostics,
+        "diagnostics_scope": (
+            "Coefficient diagnostics only; not a held-out or in-sample fit score. "
+            "Coefficient energies describe raw coefficients, not explained variance."
+        ),
+        "json_note": "Large arrays and sequences are omitted from JSON; see the pickle report.",
     }
-
+    # Validate JSON before writing either output, so unsupported values do not
+    # leave behind a successful-looking pickle with a missing JSON companion.
+    json_report = serialize_report(report) if args.json is not None else None
     print(
-        f"Nuclear-norm model: rank={spectrum['rank']} "
-        f"effective_rank={spectrum['effective_rank']:.3f} "
-        f"iterations={spectrum['n_iter']}"
+        f"Subspace model: {report['parameters']['model']} | "
+        f"features={coef.shape[0]} | voxels={coef.shape[1]}"
     )
-    print(f"In-sample mean voxel R²: {fit['r2_mean']:.6f}")
-    if args.verbose:
-        print(
-            f"Singular values: {np.array2string(spectrum['singular_values'], precision=5)}"
-        )
-        history = np.asarray(spectrum["loss_history"], dtype=float)
-        finite_history = history[np.isfinite(history)]
-        print(
-            "Objective history: "
-            + (
-                f"{len(finite_history)} finite values; final={finite_history[-1]:.6g}"
-                if finite_history.size
-                else "not recorded (fit with verbose > 1 to record)"
-            )
-        )
-
+    print("Coefficient diagnostics:")
+    _print_diagnostics(diagnostics)
+    print(report["diagnostics_scope"])
     with args.out.open("xb") as stream:
         pickle.dump(report, stream, protocol=pickle.HIGHEST_PROTOCOL)
-    if args.csv is not None:
-        singular_values = np.asarray(spectrum["singular_values"], dtype=float)
-        energy = np.asarray(spectrum["spectral_energy_fraction"], dtype=float)
-        with args.csv.open("x", newline="") as stream:
-            writer = csv.DictWriter(
-                stream,
-                fieldnames=("component", "singular_value", "spectral_energy_fraction"),
-            )
-            writer.writeheader()
-            for index, value in enumerate(singular_values):
-                writer.writerow(
-                    {
-                        "component": index + 1,
-                        "singular_value": value,
-                        "spectral_energy_fraction": energy[index],
-                    }
-                )
     if args.json is not None:
-        with args.json.open("x") as stream:
-            json.dump(serialize_report(report), stream, indent=2, allow_nan=False)
-    print(f"Saved nuclear-model summary to {args.out}")
+        with args.json.open("x", encoding="utf-8") as stream:
+            json.dump(json_report, stream, indent=2, allow_nan=False)
+            stream.write("\n")
+    print(f"Saved summary to {args.out}")
     return report
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Parse arguments and run model summarization."""
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         run(args)
-    except (ValueError, FileExistsError) as exc:
+    except (ValueError, FileExistsError, ImportError, TypeError) as exc:
         parser.error(str(exc))
 
 

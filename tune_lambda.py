@@ -1,104 +1,91 @@
-"""Tune nuclear-norm, L2, and temporal-smoothness penalties by whole-run CV.
+"""Tune rest-subspace regressions using flat whole-task-run CV.
 
-Raw designs are normalized independently in each fold using only its training
-runs. Fold divisors are saved with the sweep; they are not full-data refit scales.
+The report contains provenance, rest_pca and cv. Reuse the exact
+rest_pca['basis'] (voxels by components) for subsequent fits. Load only
+trusted pickle reports.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
+import io
 import numbers
 import pickle
 import platform
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 
 from main import build_run_designs
+from task_latent.constants import MASK, SLICE_TIMING_REF
 from task_latent.dataset.loader import DataLoader
 from task_latent.model.basis import HRFBasis
-from task_latent.model.regression_diagnostics import lambda_sweep
+from task_latent.model.rest_pca import RestPCA
+from task_latent.model.subspace_cv import cross_validate
+
+
+def nonnegative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be nonnegative")
+    return number
 
 
 def positive_int(value: str) -> int:
-    """Parse a positive integer command-line value."""
     number = int(value)
     if number <= 0:
-        raise argparse.ArgumentTypeError("must be a positive integer")
+        raise argparse.ArgumentTypeError("must be positive")
     return number
 
 
 def nonnegative_float(value: str) -> float:
-    """Parse a finite nonnegative floating-point command-line value."""
     number = float(value)
     if not np.isfinite(number) or number < 0:
         raise argparse.ArgumentTypeError("must be finite and nonnegative")
     return number
 
 
-def positive_float(value: str) -> float:
-    """Parse a finite positive floating-point command-line value."""
-    number = float(value)
-    if not np.isfinite(number) or number <= 0:
-        raise argparse.ArgumentTypeError("must be finite and positive")
-    return number
-
-
 def build_parser() -> argparse.ArgumentParser:
-    """Build the nuclear-norm tuning command-line parser."""
     parser = argparse.ArgumentParser(
-        description="Tune nuclear, L2, and temporal-smoothness penalties with whole-run cross-validation.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    parser.add_argument(
-        "-s", "--subject", required=True, help="Subject ID, for example 02"
-    )
+    parser.add_argument("-s", "--subject", required=True)
     parser.add_argument(
         "-d", "--dataset", required=True, choices=("multitask", "language")
     )
+    parser.add_argument("--k", nargs="+", type=nonnegative_int, default=[5, 10, 20])
     parser.add_argument(
-        "--lambda-nuclear",
-        "--lambda_nuclear",
-        required=True,
+        "--lambdas",
         nargs="+",
         type=nonnegative_float,
-        help="Nuclear-norm penalty grid",
+        default=[0.0, 0.01, 0.1, 1.0, 10.0, 100.0],
+        help="Complement-ridge alpha grid; zero is represented by OLS",
     )
+    parser.add_argument("--n-splits", type=positive_int, default=5)
+    parser.add_argument("--seed", type=nonnegative_int, default=0)
     parser.add_argument(
-        "--lambda-l2",
-        "--lambda_l2",
-        required=True,
-        nargs="+",
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print live per-candidate and per-fold fit statistics",
+    )
+    parser.add_argument("--voxel-batch-size", type=positive_int, default=2048)
+    parser.add_argument(
+        "--min-response-energy",
         type=nonnegative_float,
-        help="L2 penalty grid",
+        default=0.0,
+        help="Absolute integrated response-energy threshold for condition ratios only",
     )
     parser.add_argument(
-        "--lambda-smooth",
-        "--lambda_smooth",
-        nargs="+",
-        type=nonnegative_float,
-        default=[0.0],
-        help="Temporal roughness penalty grid (0 disables smoothing)",
-    )
-    parser.add_argument(
-        "--smoothness-duration-sec",
-        "--smoothness_duration_sec",
-        type=positive_float,
-        default=None,
-        help="Optional integration duration for temporal roughness in seconds",
-    )
-    parser.add_argument("--rank-k", "--rank_k", type=positive_int)
-    parser.add_argument("--n-splits", "--n_splits", type=positive_int, default=5)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--max-voxels", "--max_voxels", type=positive_int)
-    parser.add_argument(
-        "--voxel-batch-size", "--voxel_batch_size", type=positive_int, default=516
-    )
-    parser.add_argument("--max-iter", "--max_iter", type=positive_int, default=1000)
-    parser.add_argument("--tol", type=positive_float, default=1e-4)
-    parser.add_argument(
-        "-v", "--verbose", action="store_true", help="Print CV progress"
+        "--regressor-type", choices=("duration", "onset"), default="duration"
     )
     parser.add_argument(
         "--out", type=Path, required=True, help="New pickle report path"
@@ -106,328 +93,498 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def event_run_metadata(
-    events: list[Any], pairs: list[tuple[str, str]]
-) -> tuple[list[set[tuple[str, str]]], list[set[str]]]:
-    """Return modeled condition coverage and event task identities for runs."""
-    pair_set = set(pairs)
-    conditions: list[set[tuple[str, str]]] = []
-    tasks: list[set[str]] = []
-    for frame in events:
-        observed = (
-            set(zip(frame["task"], frame["trial_type"])) if not frame.empty else set()
-        )
-        conditions.append(observed & pair_set)
-        tasks.append({task for task, _ in observed})
-    return conditions, tasks
-
-
-def run_id(
-    label: str, session: str, run: str | int | None
-) -> tuple[str, str, str | None]:
-    """Return a JSON/pickle-safe physical run identity."""
-    if any(
-        not isinstance(value, str) or not value.strip() for value in (label, session)
-    ):
-        raise ValueError("Run identity label and session must be nonempty strings")
+def run_id(metadata: Any) -> tuple[str, str, str | None]:
+    label, session, run = metadata.label, metadata.session, metadata.run
+    if any(not isinstance(x, str) or not x.strip() for x in (label, session)):
+        raise ValueError("Run label and session must be nonempty strings")
     if (
         isinstance(run, bool)
-        or not (run is None or isinstance(run, (str, numbers.Integral)))
-        or (isinstance(run, str) and not run.strip())
+        or not isinstance(run, (str, numbers.Integral, type(None)))
+        or isinstance(run, str)
+        and not run.strip()
     ):
-        raise ValueError("Run identity run must be a nonempty string, integer, or null")
+        raise ValueError("Run must be a nonempty string, integer, or None")
     return label, session, None if run is None else str(run)
 
 
-def run_sort_key(identity: tuple[str, str, str | None]) -> tuple[str, str, bool, str]:
-    """Return a deterministic sort key for physical run identities."""
-    label, session, run = identity
-    return label, session, run is not None, run or ""
-
-
-def mean_finite_r2(result: dict[str, Any]) -> float:
-    """Return mean finite held-out voxel R-squared for one penalty triple."""
-    values = np.asarray(result["overall"]["r2"], dtype=float)
-    finite = values[np.isfinite(values)]
-    return float(finite.mean()) if finite.size else float("nan")
-
-
-def summarize_r2(values: Any) -> dict[str, Any]:
-    """Summarize finite voxelwise R² values with mean and distribution percentiles.
-
-    Parameters
-    ----------
-    values : array-like
-        Voxelwise R² scores. Non-finite entries are excluded.
-
-    Returns
-    -------
-    dict
-        Finite voxel count, mean, and the 5th, 25th, 50th, 75th, and 95th
-        percentiles. Scores are not clipped, so negative R² values remain visible.
-
-    Examples
-    --------
-    >>> summary = summarize_r2([0.1, 0.2, 0.3, float("nan")])
-    >>> summary["mean"], summary["percentiles"]["p50"]
-    (0.2, 0.2)
-    """
-    scores = np.asarray(values, dtype=float)
-    finite = scores[np.isfinite(scores)]
-    percentiles = (5, 25, 50, 75, 95)
-    return {
-        "valid_voxels": int(finite.size),
-        "mean": float(finite.mean()) if finite.size else float("nan"),
-        "percentiles": {
-            f"p{percentile}": float(value)
-            for percentile, value in zip(
-                percentiles,
-                np.percentile(finite, percentiles)
-                if finite.size
-                else [np.nan] * len(percentiles),
+def _run_records(data: Any, name: str) -> list[tuple[tuple[str, str, str | None], int]]:
+    if (
+        not data.fmri
+        or len(data.fmri) != len(data.events)
+        or len(data.fmri) != len(data.scan_metadata)
+    ):
+        raise ValueError(
+            f"{name} runs, events and metadata must be nonempty and aligned"
+        )
+    records = []
+    for index, (meta, y) in enumerate(zip(data.scan_metadata, data.fmri)):
+        if meta.scan_index != index:
+            raise ValueError(f"{name} metadata scan_index does not match data order")
+        if np.asarray(y).ndim != 2 or not all(y.shape) or y.shape[0] != meta.n_frames:
+            raise ValueError(
+                f"{name} run {index} has invalid dimensions or frame count"
             )
-        },
+        records.append((run_id(meta), index))
+    if len({identity for identity, _ in records}) != len(records):
+        raise ValueError(f"{name} run identities must be unique")
+    return sorted(
+        records,
+        key=lambda item: (
+            item[0][0],
+            item[0][1],
+            item[0][2] is not None,
+            item[0][2] or "",
+        ),
+    )
+
+
+def _mask_info(rest_mask: Any, task_mask: Any) -> dict[str, Any]:
+    if (
+        len(rest_mask.shape) != 3
+        or len(task_mask.shape) != 3
+        or rest_mask.shape != task_mask.shape
+    ):
+        raise ValueError("Rest and task masks must have identical 3D shapes")
+    affine = np.asarray(rest_mask.affine, dtype=np.float64)
+    other = np.asarray(task_mask.affine, dtype=np.float64)
+    if (
+        affine.shape != (4, 4)
+        or other.shape != (4, 4)
+        or not np.isfinite(affine).all()
+        or not np.isfinite(other).all()
+        or not np.allclose(affine, other, rtol=0, atol=1e-6)
+    ):
+        raise ValueError("Rest and task mask affines differ or are invalid")
+    a, b = np.asarray(rest_mask.dataobj), np.asarray(task_mask.dataobj)
+    if not np.isfinite(a).all() or not np.isfinite(b).all():
+        raise ValueError("Masks must be finite")
+    a, b = a != 0, b != 0
+    if not np.array_equal(a, b) or not np.any(a):
+        raise ValueError(
+            "Rest and task masks must contain the same nonempty voxel support"
+        )
+    return {
+        "path": str(MASK),
+        "shape": tuple(rest_mask.shape),
+        "affine": affine.copy(),
+        "n_voxels": int(a.sum()),
+        "support_sha256": hashlib.sha256(
+            np.ascontiguousarray(a, dtype=np.uint8).tobytes()
+        ).hexdigest(),
+        "hash_description": "SHA-256 of C-order uint8 nonzero mask support; shape and affine stored separately",
     }
 
 
-def rank_lambda_results(sweep: dict[str, Any]) -> list[dict[str, Any]]:
-    """Rank penalty triples by mean finite held-out voxel R-squared."""
-    ranked = []
-    for result in sweep["results"]:
-        r2 = mean_finite_r2(result)
-        split_diagnostics = []
-        for split_index, fold in enumerate(result["folds"], start=1):
-            diagnostic = {
-                "split": split_index,
-                "status": fold.get("status", "unknown"),
-                "validation_runs": fold.get("validation", []),
-                "training_scales": fold.get("training_scales"),
-            }
-            if diagnostic["status"] == "scored":
-                diagnostic.update(summarize_r2(fold["r2"]))
-            else:
-                diagnostic["missing_training_pairs"] = fold.get(
-                    "missing_training_pairs", []
-                )
-                diagnostic["invalid_training_scale_pairs"] = fold.get(
-                    "invalid_training_scale_pairs", []
-                )
-            split_diagnostics.append(diagnostic)
-        scored_splits = [
-            split for split in split_diagnostics if split["status"] == "scored"
+def _plot_paths(out: Path) -> dict[str, Path]:
+    return {
+        name: out.with_name(f"{out.stem}_{name}.png")
+        for name in ("cv_lambda", "cv_k", "energy_k", "response_energy_k")
+    }
+
+
+def _response_energy_path(out: Path) -> Path:
+    return out.with_name(f"{out.stem}_response_energy.csv")
+
+
+def _write_response_energy_csv(cv: dict[str, Any], stream: Any) -> None:
+    """Write every candidate/fold/condition, including invalid ratios."""
+    writer = csv.writer(stream)
+    writer.writerow(
+        [
+            "model",
+            "k",
+            "alpha",
+            "fold",
+            "task",
+            "condition",
+            "in_energy",
+            "out_energy",
+            "total_energy",
+            "out_fraction",
+            "valid",
         ]
-        mean_fold_r2 = (
-            float(np.mean([split["mean"] for split in scored_splits]))
-            if scored_splits
-            else float("nan")
-        )
-        mean_fold_percentiles = {
-            percentile: (
-                float(
-                    np.mean(
-                        [split["percentiles"][percentile] for split in scored_splits]
-                    )
+    )
+    for result in cv["results"]:
+        candidate = result["candidate"]
+        for fold_index, fold in enumerate(result["folds"], start=1):
+            energy = fold["response_energy"]
+            for i, (task, condition) in enumerate(energy["conditions"]):
+                writer.writerow(
+                    [
+                        candidate["model"],
+                        candidate["k"],
+                        candidate["alpha"],
+                        fold_index,
+                        task,
+                        condition,
+                        energy["in_energy"][i],
+                        energy["out_energy"][i],
+                        energy["total_energy"][i],
+                        energy["out_fraction"][i],
+                        bool(energy["valid"][i]),
+                    ]
                 )
-                if scored_splits
-                else float("nan")
+
+
+def _print_progress(event: dict[str, Any]) -> None:
+    """Print live CV preparation, fold statistics, and pooled candidate scores."""
+    kind = event["event"]
+    if kind == "prepare":
+        print(
+            f"Preparing {event['folds']} folds for {event['candidates']} candidates...",
+            flush=True,
+        )
+    elif kind == "prepared":
+        cache = (
+            "cached"
+            if event["cached"]
+            else "recomputed per fit (cache exceeds 256 MiB)"
+        )
+        print(f"Fold designs ready; response projections {cache}.", flush=True)
+    else:
+        candidate = event["candidate"]
+        label = (
+            f"[{event['candidate_index']}/{event['candidate_count']}] "
+            f"model={candidate['model']} K={candidate['k']} alpha={candidate['alpha']:g}"
+        )
+        if kind == "fit_start":
+            print(
+                f"{label} fold={event['fold_index']}/{event['fold_count']} starting",
+                flush=True,
             )
-            for percentile in ("p5", "p25", "p50", "p75", "p95")
-        }
-        ranked.append(
-            {
-                "lambda_nuclear": result["lambda_nuclear"],
-                "lambda_l2": result["lambda_l2"],
-                "lambda_smooth": result.get("lambda_smooth", 0.0),
-                "mean_finite_r2": r2,
-                "r2_valid_voxels": result["overall"]["r2_valid_voxels"],
-                "scored_folds": sum(
-                    fold.get("status") == "scored" for fold in result["folds"]
-                ),
-                "mean_fold_r2": mean_fold_r2,
-                "mean_fold_percentiles": mean_fold_percentiles,
-                "split_diagnostics": split_diagnostics,
-            }
-        )
-    ranked.sort(
-        key=lambda row: (
-            not np.isfinite(row["mean_finite_r2"]),
-            -row["mean_finite_r2"] if np.isfinite(row["mean_finite_r2"]) else 0.0,
-            row["lambda_nuclear"],
-            row["lambda_l2"],
-            row["lambda_smooth"],
-        )
-    )
-    return ranked
+        elif kind == "fit_end":
+            response_summary = ""
+            if "response_median_out_fraction" in event:
+                response_summary += f" training response median out fraction={event['response_median_out_fraction']:.6g}"
+            if "response_valid_conditions" in event:
+                response_summary += (
+                    f" valid conditions={event['response_valid_conditions']}"
+                )
+            print(
+                f"{label} fold={event['fold_index']}/{event['fold_count']} "
+                f"held-out mean R²={event['r2_mean']:.6g} mean MSE={event['mse_mean']:.6g} "
+                f"valid voxels={event['r2_valid_voxels']} "
+                f"training coefficient energy in={event['in_energy']:.6g} out={event['out_energy']:.6g} "
+                f"fit={event['fit_seconds']:.2f}s score={event['score_seconds']:.2f}s"
+                f"{response_summary}",
+                flush=True,
+            )
+        elif kind == "candidate_end":
+            print(
+                f"{label} pooled held-out mean R²={event['r2_mean']:.6g} "
+                f"mean MSE={event['mse_mean']:.6g} valid voxels={event['r2_valid_voxels']}",
+                flush=True,
+            )
 
 
-def select_best_lambda(
-    ranked: list[dict[str, Any]],
-) -> tuple[float, float, float] | None:
-    """Select the best finite-R² triple, with smallest penalties breaking ties."""
-    if not ranked or not np.isfinite(ranked[0]["mean_finite_r2"]):
-        return None
-    return (
-        ranked[0]["lambda_nuclear"],
-        ranked[0]["lambda_l2"],
-        ranked[0].get("lambda_smooth", 0.0),
+def _plot_reports(cv: dict[str, Any], files: dict[str, Any]) -> None:
+    """Plot selection CV scores, which are not independent test estimates."""
+    results = cv["results"]
+    regularized = [r for r in results if r["candidate"]["model"] == "regularized"]
+    restricted = sorted(
+        (r for r in results if r["candidate"]["model"] == "restricted"),
+        key=lambda r: r["candidate"]["k"],
     )
+    ols = next(r for r in results if r["candidate"]["model"] == "ols")
+    ks = sorted({r["candidate"]["k"] for r in regularized})
+    best = [
+        max(
+            (r for r in regularized if r["candidate"]["k"] == k),
+            key=lambda r: (r["metrics"]["r2_mean"], -r["candidate"]["alpha"]),
+        )
+        for k in ks
+    ]
+
+    fig, ax = plt.subplots(figsize=(7, 4.5), constrained_layout=True)
+    for k in ks:
+        rows = sorted(
+            (r for r in regularized if r["candidate"]["k"] == k),
+            key=lambda r: r["candidate"]["alpha"],
+        )
+        ax.plot(
+            [r["candidate"]["alpha"] for r in rows],
+            [r["metrics"]["r2_mean"] for r in rows],
+            marker="o",
+            label=f"K={k}",
+        )
+    ax.axhline(
+        ols["metrics"]["r2_mean"], color="black", linestyle="--", label="OLS (alpha=0)"
+    )
+    ax.set_xscale("log")
+    ax.set(
+        xlabel="Complement ridge alpha",
+        ylabel="Pooled held-out mean voxel R²",
+        title="Selection CV: alpha",
+    )
+    ax.legend()
+    fig.savefig(files["cv_lambda"], format="png", dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(7, 4.5), constrained_layout=True)
+    ax.plot(
+        ks,
+        [r["metrics"]["r2_mean"] for r in best],
+        marker="o",
+        label="Regularized (best alpha per K)",
+    )
+    ax.plot(
+        [r["candidate"]["k"] for r in restricted],
+        [r["metrics"]["r2_mean"] for r in restricted],
+        marker="o",
+        label="Restricted",
+    )
+    ax.axhline(ols["metrics"]["r2_mean"], color="black", linestyle="--", label="OLS")
+    ax.set(
+        xlabel="Rest components K",
+        ylabel="Pooled held-out mean voxel R²",
+        title="Selection CV: K",
+    )
+    ax.legend()
+    fig.savefig(files["cv_k"], format="png", dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(7, 4.5), constrained_layout=True)
+    for family, rows in (
+        ("Regularized (best alpha per K)", best),
+        ("Restricted", restricted),
+    ):
+        inside = [
+            np.mean([np.sum(f["energy"]["in_energy"]) for f in r["folds"]])
+            for r in rows
+        ]
+        outside = [
+            np.mean([np.sum(f["energy"]["out_energy"]) for f in r["folds"]])
+            for r in rows
+        ]
+        x = [r["candidate"]["k"] for r in rows]
+        ax.plot(x, inside, marker="o", label=f"{family}: in")
+        ax.plot(x, outside, marker="x", linestyle="--", label=f"{family}: out")
+    ax.set(
+        xlabel="Rest components K",
+        ylabel="Mean training-fold coefficient energy",
+        title="Selection CV: raw-design coefficient energy",
+    )
+    ax.legend(fontsize="small")
+    fig.savefig(files["energy_k"], format="png", dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(7, 4.5), constrained_layout=True)
+    for family, rows in (
+        ("Regularized (best alpha per K)", best),
+        ("Restricted", restricted),
+    ):
+        means = []
+        for result in rows:
+            medians = np.asarray(
+                [
+                    fold["response_energy"]["median_out_fraction"]
+                    for fold in result["folds"]
+                ],
+                dtype=float,
+            )
+            finite = medians[np.isfinite(medians)]
+            means.append(float(np.mean(finite)) if finite.size else float("nan"))
+        ax.plot([r["candidate"]["k"] for r in rows], means, marker="o", label=family)
+    ax.set(
+        xlabel="Rest components K",
+        ylabel="Mean across folds of median condition out fraction",
+        title="Selection CV: training reconstructed response energy",
+    )
+    ax.legend(fontsize="small")
+    fig.savefig(files["response_energy_k"], format="png", dpi=150)
+    plt.close(fig)
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    """Load data, execute the nuclear penalty sweep, and save a report."""
-    if args.out.exists() or args.out.is_symlink():
-        raise FileExistsError(f"Output already exists: {args.out}")
-    if not args.out.parent.is_dir():
-        raise ValueError("Output parent directory does not exist")
+    out = Path(args.out)
+    paths = _plot_paths(out)
+    response_energy_path = _response_energy_path(out)
+    for path in [out, *paths.values(), response_energy_path]:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Output already exists: {path}")
     if args.n_splits < 2:
         raise ValueError("n_splits must be at least 2")
-    if args.seed < 0:
-        raise ValueError("seed must be nonnegative")
+    if args.seed < 0 or args.voxel_batch_size < 1:
+        raise ValueError("seed must be nonnegative and voxel batch size positive")
+    if (
+        isinstance(args.min_response_energy, (bool, np.bool_))
+        or not isinstance(args.min_response_energy, numbers.Real)
+        or not np.isfinite(float(args.min_response_energy))
+        or args.min_response_energy < 0
+    ):
+        raise ValueError("min_response_energy must be finite and nonnegative")
+    ks = sorted(set(args.k))
+    lambdas = sorted(set(args.lambdas))
+    if not ks or any(
+        isinstance(k, bool) or not isinstance(k, numbers.Integral) or k < 0 for k in ks
+    ):
+        raise ValueError("K values must be nonnegative integers")
+    if not lambdas or any(not np.isfinite(a) or a < 0 for a in lambdas):
+        raise ValueError("lambdas must be finite and nonnegative")
+    alphas = [float(a) for a in lambdas if a > 0]
+    if not alphas:
+        raise ValueError(
+            "At least one positive lambda is required; zero is represented by OLS"
+        )
 
-    data = DataLoader(args.dataset, args.subject).load(normalize=True)
-    if not data.fmri:
-        raise ValueError("No fMRI runs were found")
-    basis = HRFBasis(
-        duration_sec=30.0,
-        knots_per_sec=0.25,
-        knot_spacing="uniform",
-        basis_type="cr",
-        zero_at_onset=True,
-    ).create()
-    X_by_run, feature_labels, _ = build_run_designs(
-        data, basis, normalize_condition_groups=False
-    )
-    if not X_by_run or not feature_labels:
-        raise ValueError("No modeled task events were found")
-    pairs = list(
-        dict.fromkeys((task, condition) for task, condition, _ in feature_labels)
-    )
-    run_conditions, run_tasks = event_run_metadata(data.events, pairs)
+    rest_loader = DataLoader(args.dataset, args.subject, exclude_rest=False)
+    rest = rest_loader.load(tasks=["rest"], normalize=True)
+    rest_records = _run_records(rest, "Rest")
+    if any(identity[0] != "rest" for identity, _ in rest_records):
+        raise ValueError("Dedicated rest load returned a non-rest run")
+    task_loader = DataLoader(args.dataset, args.subject)
+    data = task_loader.load(normalize=True)
+    records = _run_records(data, "Task")
+    if any(identity[0] == "rest" for identity, _ in records):
+        raise ValueError("Task load unexpectedly includes a dedicated rest run")
+    if len(records) < args.n_splits:
+        raise ValueError("Not enough task runs for the requested splits")
+    mask = _mask_info(rest_loader.mask, task_loader.mask)
+    rest_runs = [rest.fmri[i] for _, i in rest_records]
+    y_runs = [data.fmri[i] for _, i in records]
+    if any(y.shape[1] != mask["n_voxels"] for y in rest_runs + y_runs):
+        raise ValueError("Rest/task voxel counts do not match the shared mask")
 
-    ids = [run_id(meta.label, meta.session, meta.run) for meta in data.scan_metadata]
-    if len(set(ids)) != len(ids):
-        raise ValueError("Duplicate physical run identity")
-    order = sorted(range(len(ids)), key=lambda index: run_sort_key(ids[index]))
-    if args.n_splits > len(order):
-        raise ValueError("n_splits cannot exceed the number of loaded runs")
-
-    total_voxels = data.fmri[0].shape[1]
-    n_voxels = min(args.max_voxels or total_voxels, total_voxels)
-    X = [X_by_run[index] for index in order]
-    Y = [data.fmri[index][:, :n_voxels] for index in order]
-    run_conditions = [run_conditions[index] for index in order]
-    run_tasks = [run_tasks[index] for index in order]
-    ordered_ids = [ids[index] for index in order]
-    estimator_options = {
-        "rank_k": args.rank_k,
-        "max_iter": args.max_iter,
-        "tol": args.tol,
-        "verbose": 1 if args.verbose else 0,
+    if args.verbose:
+        print(
+            f"Fitting rest PCA: {len(rest_runs)} runs, {sum(len(y) for y in rest_runs)} frames, {mask['n_voxels']} voxels, K={max(ks)}...",
+            flush=True,
+        )
+    pca = RestPCA(
+        max(ks), block_size=args.voxel_batch_size, random_state=args.seed
+    ).fit(rest_runs)
+    if args.verbose:
+        print(
+            f"Rest PCA complete: solver={pca.solver_}, retained variance={pca.explained_variance_ratio_.sum():.6g}.",
+            flush=True,
+        )
+    q = pca.basis_
+    if (
+        q.shape != (mask["n_voxels"], max(ks))
+        or not np.isfinite(q).all()
+        or not np.allclose(q.T @ q, np.eye(max(ks)), rtol=1e-5, atol=1e-6)
+    ):
+        raise ValueError("Rest PCA returned an invalid voxel basis")
+    hrf_options: dict[str, Any] = {
+        "duration_sec": 30.0,
+        "knots_per_sec": 0.5,
+        "knot_spacing": "uniform",
+        "basis_type": "cr",
+        "zero_at_onset": True,
     }
-    sweep = lambda_sweep(
-        X,
-        Y,
-        pairs,
-        basis.basis,
-        basis.times,
-        run_conditions,
-        run_tasks,
-        args.lambda_nuclear,
-        args.lambda_l2,
+    hrf = HRFBasis(**hrf_options).create()
+    designs, labels, _ = build_run_designs(
+        data, hrf, normalize_condition_groups=False, regressor_type=args.regressor_type
+    )
+    if not labels or set(designs) != {i for _, i in records}:
+        raise ValueError(
+            "No modeled task events or run design indices do not match metadata"
+        )
+    x_runs = [designs[i] for _, i in records]
+    ids = [identity for identity, _ in records]
+    cv = cross_validate(
+        x_runs,
+        y_runs,
+        q,
+        labels,
+        ks,
+        alphas,
         n_splits=args.n_splits,
         seed=args.seed,
-        estimator_options=estimator_options,
-        voxel_batch_size=args.voxel_batch_size,
-        verbose=args.verbose,
-        lambdas_smooth=getattr(args, "lambda_smooth", [0.0]),
-        normalize_training_designs=True,
-        smoothness_duration_sec=getattr(args, "smoothness_duration_sec", None),
+        block_size=args.voxel_batch_size,
+        run_ids=ids,
+        refit=False,
+        progress_callback=_print_progress if args.verbose else None,
+        hrf_basis=hrf.basis,
+        hrf_times=hrf.times,
+        min_response_energy=float(args.min_response_energy),
     )
-    ranked = rank_lambda_results(sweep)
-    best = select_best_lambda(ranked)
+    cv.pop("final_model", None)
     report = {
         "provenance": {
-            "subject": args.subject,
             "dataset": args.dataset,
-            "normalize": True,
+            "subject": args.subject,
+            "rest_run_ids": [identity for identity, _ in rest_records],
+            "task_run_ids": ids,
+            "task_scan_indices": [i for _, i in records],
+            "rest_scan_indices": [i for _, i in rest_records],
+            "rest_frames": [rest.fmri[i].shape[0] for _, i in rest_records],
+            "task_frames": [data.fmri[i].shape[0] for _, i in records],
+            "mask": mask,
+            "regressor_type": args.regressor_type,
+            "hrf_options": hrf_options,
+            "min_response_energy": float(args.min_response_energy),
+            "slice_timing_ref": SLICE_TIMING_REF,
+            "preprocessing": {
+                "loader_normalize": True,
+                "loader_normalization": "per-run voxelwise scipy zscore (ddof=0); NaNs replaced by zero",
+                "source": "preprocfinal; upstream preprocessing parameters are not inferred",
+                "design": "raw condition blocks; CV computes training-only block RMS scales",
+            },
+            "lambda_grid_requested": lambdas,
+            "zero_lambda": "represented by the OLS candidate, not passed as an alpha",
             "python_version": platform.python_version(),
             "numpy_version": np.__version__,
-            "lambda_nuclear_grid": list(args.lambda_nuclear),
-            "lambda_l2_grid": list(args.lambda_l2),
-            "lambda_smooth_grid": list(getattr(args, "lambda_smooth", [0.0])),
-            "smoothness_duration_sec": getattr(args, "smoothness_duration_sec", None),
-            "n_splits": args.n_splits,
-            "seed": args.seed,
-            "estimator_options": estimator_options,
-            "design_normalization": "condition Frobenius norms computed from training runs separately for each fold and applied to training and validation",
-            "voxel_selection": {
-                "kind": "first_n",
-                "indices": np.arange(n_voxels),
-                "total_voxels": total_voxels,
-                "requested_max_voxels": args.max_voxels,
-            },
-            "runs": [
-                dict(zip(("label", "session", "run"), identity))
-                for identity in ordered_ids
-            ],
         },
-        "scoring_description": "Whole-run CV; residual sums pooled across held-out runs; SST centered within each held-out run; candidates ranked by mean finite voxel R-squared.",
-        "basis": basis.basis,
-        "basis_times": basis.times,
-        "condition_scales": None,
-        "condition_scales_description": "Fold-specific training scales are recorded in lambda_sweep; no full-data refit scales were computed.",
-        "ranked_candidates": ranked,
-        "best_parameters": (
-            {"lambda_nuclear": best[0], "lambda_l2": best[1], "lambda_smooth": best[2]}
-            if best is not None
-            else None
-        ),
-        "lambda_sweep": sweep,
+        "rest_pca": {
+            "basis": q,
+            "mean": pca.mean_,
+            "explained_variance_ratio": pca.explained_variance_ratio_,
+            "singular_values": pca.singular_values_,
+            "total_variance": pca.total_variance_,
+            "n_components": pca.n_components_,
+            "solver": pca.solver_,
+            "backend": pca.backend_,
+            "sklearn_version": pca.sklearn_version_,
+            "n_oversamples": pca.n_oversamples_,
+            "n_iter": pca.n_iter_,
+            "random_state": args.seed,
+            "block_size": args.voxel_batch_size,
+            "centering": "pooled across dedicated rest frames, independently for each voxel",
+            "basis_orientation": "voxels by components; columns ordered by decreasing rest variance",
+        },
+        "cv": cv,
     }
-
-    with args.out.open("xb") as stream:
-        pickle.dump(report, stream, protocol=pickle.HIGHEST_PROTOCOL)
-    print("Nuclear-norm tuning results:")
-    print(
-        "Candidates ranked by pooled R²; displayed R² summaries are averages over scored folds."
-    )
-    for rank, row in enumerate(ranked, start=1):
-        percentiles = row["mean_fold_percentiles"]
-        print(
-            f"  {rank}. lambda_nuclear={row['lambda_nuclear']:g} "
-            f"lambda_l2={row['lambda_l2']:g} "
-            f"lambda_smooth={row['lambda_smooth']:g} "
-            f"mean_fold_r2={row['mean_fold_r2']:.6f} "
-            f"folds={row['scored_folds']} "
-            f"R²[p05={percentiles['p5']:.6f}, p25={percentiles['p25']:.6f}, "
-            f"p50={percentiles['p50']:.6f}, p75={percentiles['p75']:.6f}, "
-            f"p95={percentiles['p95']:.6f}]"
-        )
-        for split in row["split_diagnostics"]:
-            if split["status"] != "scored":
-                print(
-                    f"     fold {split['split']} skipped: {split['status']}; "
-                    f"missing={split.get('missing_training_pairs', [])}; "
-                    f"invalid_scales={split.get('invalid_training_scale_pairs', [])}"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    created: list[Path] = []
+    try:
+        # Exclusive opens prevent overwrites even if another process races us.
+        with ExitStack() as stack:
+            files = {}
+            for name, path in {
+                "report": out,
+                **paths,
+                "response_energy_csv": response_energy_path,
+            }.items():
+                files[name] = stack.enter_context(path.open("xb"))
+                created.append(path)
+            _plot_reports(cv, files)
+            csv_stream = stack.enter_context(
+                io.TextIOWrapper(
+                    files["response_energy_csv"], encoding="utf-8", newline=""
                 )
-    if best is None:
-        print("No finite R-squared result; no penalty triple could be selected.")
-    else:
-        print(
-            f"Selected parameters: lambda_nuclear={best[0]:g}, lambda_l2={best[1]:g}, lambda_smooth={best[2]:g}"
-        )
-    print(f"Saved tuning report to {args.out}")
+            )
+            _write_response_energy_csv(cv, csv_stream)
+            pickle.dump(report, files["report"], protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
+    print("\nWhole-run selection CV (pooled mean voxel R²):")
+    print("Winning scores can be optimistic; no independent test estimate is provided.")
+    for family, candidate in cv["selected_by_model"].items():
+        result = next(r for r in cv["results"] if r["candidate"] == candidate)
+        print(f"  {family}: {result['metrics']['r2_mean']:.6g} {candidate}")
+    print(f"Selected model: {cv['selected']}")
+    print(f"Saved report: {out}")
+    print(f"Saved response energy CSV: {response_energy_path}")
+    for path in paths.values():
+        print(f"Saved plot: {path}")
     return report
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Parse arguments and run penalty tuning."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    try:
-        run(args)
-    except (ValueError, FileExistsError) as exc:
-        parser.error(str(exc))
+def main() -> None:
+    run(build_parser().parse_args())
 
 
 if __name__ == "__main__":

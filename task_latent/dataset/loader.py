@@ -213,20 +213,21 @@ class DataLoader:
             if verbose:
                 print(f"Loading data for task '{task}'...")
 
-            # get tr for task
-            tr = self.file_mapper.get_tr(task)
-
             # get runs available for task
             runs = self.file_mapper.tasks_iter[task]
 
-            # get sessions avaialble for task
-            task_sessions = self.file_mapper.get_sessions_task(task)
+            # Only sessions with final preprocessed BOLD data can be loaded.
+            task_sessions = list(runs)
 
             # check if sessions are available for task
             if len(task_sessions) == 0:
                 raise ValueError(
-                    f"No sessions found for task '{task}' and subject '{self.subject}'."
+                    f"No sessions found with preprocfinal BOLD files for task '{task}' "
+                    f"and subject '{self.subject}'."
                 )
+
+            # get tr for task
+            tr = self.file_mapper.get_tr(task)
 
             # load files for each session
             for session in task_sessions:
@@ -269,7 +270,7 @@ class DataLoader:
                         condition_onset_offsets = {}
                     else:
                         event_file = self.file_mapper.get_session_event_files(
-                            session, task, run=run
+                            session, task, run=run, exact_run=True
                         )
                         if len(event_file) == 0:
                             raise ValueError(
@@ -433,13 +434,22 @@ class DataLoader:
             raise TypeError(
                 f"Expected Nifti1Image for fMRI data. Got {type(img)} instead."
             )
-        # apply mask to get 2D data
-        data_2d = apply_mask(img, self.mask)  # shape: time x voxels
+        img_affine = img.affine
+        mask_affine = getattr(self.mask, "affine", None)
+        if (
+            img_affine is None
+            or mask_affine is None
+            or not np.isfinite(img_affine).all()
+            or not np.isfinite(mask_affine).all()
+        ):
+            raise ValueError(f"fMRI file {fp} or mask has a non-finite affine.")
 
-        # check for any NaNs
-        if np.isnan(data_2d).any():
+        # Nilearn checks the mask grid; don't let it silently replace nonfinite data.
+        data_2d = apply_mask(img, self.mask, ensure_finite=False)  # time x voxels
+
+        if not np.isfinite(data_2d).all():
             raise ValueError(
-                f"fMRI file {fp} contains null values. Check mask or preprocessing outputs"
+                f"fMRI file {fp} contains non-finite values. Check mask or preprocessing outputs"
             )
 
         if normalize:
