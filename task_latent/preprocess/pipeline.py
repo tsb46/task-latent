@@ -7,6 +7,8 @@ Steps:
 2) Detrending
 3) High-pass filtering (> 0.01 Hz)
 4) Smoothing
+
+TODO: Integrate euskalibur dataset into the preprocessing pipeline.
 """
 
 import os
@@ -19,7 +21,7 @@ from nilearn.image import clean_img, resample_to_img, smooth_img
 from nilearn.masking import apply_mask, unmask
 
 # File path to mask
-from task_latent.constants import MASK
+from task_latent.constants import MASKS
 from task_latent.io.file import FileMapper
 
 # Preprocessing parameters
@@ -134,7 +136,7 @@ class PreprocessingPipeline:
                     fmri_file=args[0],
                     output_path=args[1],
                     tr=tr,
-                    mask=MASK,
+                    mask=MASKS[self.dataset],
                     fwhm=FWHM,
                     highpass=HIGHPASS,
                     detrend=True,

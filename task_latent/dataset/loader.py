@@ -3,6 +3,7 @@ Class for managing and loading preprocessed dataset files
 """
 
 from dataclasses import dataclass
+import os
 from typing import Literal
 
 import nibabel as nib
@@ -12,12 +13,14 @@ from nilearn.masking import apply_mask, unmask
 from scipy.stats import zscore
 
 from task_latent.constants import (
+    EUSKALIBUR_CONDITION_LABELS,
     LANGUAGE_REST_LABEL_TASK,
-    MASK,
+    MASKS,
     MULTITASK_REST_LABEL_TASK_A,
     MULTITASK_REST_LABEL_TASK_B,
 )
 from task_latent.dataset.events import (
+    create_event_df_afni,
     get_condition_onset_offsets,
     multitask_block_grouper,
 )
@@ -70,6 +73,8 @@ class Dataset:
     -----------
     fmri: list[np.ndarray]
         List of 2D (time, voxel) matrices of fMRI scans
+    physio: list[pd.DataFrame] | None
+        List of physiological recordings corresponding to the fMRI scans. Can be None if no physiological data is available.
     events: list[pd.DataFrame]
         List of BIDs-formatted event Pandas dataframes. Order of dataframes matches
         the scans in the fMRI list.
@@ -87,6 +92,7 @@ class Dataset:
 
     # data
     fmri: list[np.ndarray]
+    physio: list[pd.DataFrame] | None
     events: list[pd.DataFrame]
     scan_metadata: list[ScanMetadata]
     # conditions metadata
@@ -105,7 +111,7 @@ class DataLoader:
     Parameters
     ----------
     dataset : str
-        The dataset name. Currently only 'multitask' and 'language' are supported.
+        The dataset name. Currently only 'multitask' and 'language' and 'euskalibur' are supported.
     subject : str
         The subject identifier.
     exclude_rest: bool
@@ -137,7 +143,7 @@ class DataLoader:
 
     def __init__(
         self,
-        dataset: Literal["multitask", "language"],
+        dataset: Literal["multitask", "language", "euskalibur"],
         subject: str,
         exclude_rest: bool = True,
     ):
@@ -147,14 +153,14 @@ class DataLoader:
         Parameters
         ----------
         dataset : str
-            The dataset name. Currently only 'multitask' and 'language' are supported.
+            The dataset name. Currently only 'multitask', 'language', and 'euskalibur' are supported.
         subject : str
             The subject identifier.
         exclude_rest : bool, optional
             Whether to exclude rest runs from the dataset. Default is True.
         """
-        # ensure dataset is 'multitask' or 'language'
-        if dataset not in ["multitask", "language"]:
+        # ensure dataset is 'multitask', 'language', or 'euskalibur'
+        if dataset not in ["multitask", "language", "euskalibur"]:
             raise ValueError(f"Dataset '{dataset}' is not supported for DataLoader.")
         # ensure subject is passed
         if not subject:
@@ -171,12 +177,14 @@ class DataLoader:
             t for t in self.file_mapper.tasks if not (self.exclude_rest and t == "rest")
         ]
         # attach mask to instance
-        self.mask = nib.load(MASK)
+        self.mask = nib.load(MASKS[self.dataset])
 
     def load(
         self,
         tasks: list[str] | None = None,
         normalize: bool = True,
+        include_physio: bool = False,
+        normalize_physio: bool = True,
         verbose: bool = True,
     ) -> Dataset:
         """
@@ -188,6 +196,11 @@ class DataLoader:
             The task identifier(s) to load. If None, all tasks will be loaded. Default is None
         normalize : bool, optional
             Whether to normalize (z-score) the fMRI data along the time dimension. Default is True.
+        include_physio : bool, optional
+            Whether to include physiological data. Default is False. Physiological data is only
+            available for the euskalibur dataset.
+        normalize_physio : bool, optional
+            Whether to normalize (z-score) the physiological data along the time dimension. Default is True.
         verbose : bool, optional
             Whether to print progress messages. Default is True.
         """
@@ -203,8 +216,15 @@ class DataLoader:
         else:
             tasks = self.tasks
 
+        if include_physio and self.dataset != "euskalibur":
+            print(
+                "Physiological data is only available for the euskalibur dataset. Ignoring include_physio flag."
+            )
+            include_physio = False
+
         # initialize data list/dicts for tasks
         fmri = []
+        physio = []
         events = []
         scan_metadata = []
         scan_indx = 0
@@ -235,28 +255,18 @@ class DataLoader:
                     print(f"  Loading session '{session}'...")
                 # loop through runs for this session
                 for run in runs[session]:
-                    if verbose:
+                    if verbose and run is not None:
                         print(f"    Loading run '{run}'...")
                     fmri_files = self.file_mapper.get_session_fmri_files(
                         session, task, run=run, desc="preprocfinal"
                     )
-                    # if no fMRI file is found, raise error
-                    if len(fmri_files) == 0:
-                        raise ValueError(
-                            f"No fMRI file found for session '{session}' "
-                            f"and task '{task}' "
-                            f"and run {run}."
-                        )
-                    elif len(fmri_files) > 1:
-                        # raise error if multiple fMRI files are found
-                        raise ValueError(
-                            f"Multiple fMRI files found for session '{session}' "
-                            f"and task '{task}' and run {run}."
-                        )
+                    self._check_file_return_valid(
+                        fmri_files, "fmri", session, task, run
+                    )
                     # load fMRI file into 2D array or 4D image
                     fmri_data = self.load_fmri(
                         fmri_files[0],
-                        normalize=normalize,
+                        normalize_fmri=normalize,
                         verbose=verbose,
                     )
                     # append data to dataset
@@ -272,17 +282,9 @@ class DataLoader:
                         event_file = self.file_mapper.get_session_event_files(
                             session, task, run=run, exact_run=True
                         )
-                        if len(event_file) == 0:
-                            raise ValueError(
-                                f"Warning: No event file found for session '{session}' "
-                                f"and task '{task}' and run {run}."
-                            )
-                        elif len(event_file) > 1:
-                            raise ValueError(
-                                f"Multiple event files found for session '{session}' "
-                                f"and task '{task}' "
-                                f"and run {run}."
-                            )
+                        self._check_file_return_valid(
+                            event_file, "event", session, task, run
+                        )
                         # convert event file to dataframe
                         event_df, conditions, condition_onset_offsets = (
                             self.events_to_df(
@@ -294,6 +296,17 @@ class DataLoader:
                             )
                         )
                     events.append(event_df)
+
+                    if include_physio:
+                        fp = self.file_mapper.get_session_physio_files(
+                            session=session, task=task, run=run
+                        )
+                        self._check_file_return_valid(fp, "physio", session, task, run)
+                        physio_data = self.load_physio(
+                            fp[0],
+                            normalize_physio=normalize_physio,
+                        )
+                        physio.append(physio_data)
 
                     # create scan metadata object
                     metadata = ScanMetadata(
@@ -321,6 +334,7 @@ class DataLoader:
         return Dataset(
             fmri=fmri,
             events=events,
+            physio=physio,
             scan_metadata=scan_metadata,
             subject=self.subject,
             normalize=normalize,
@@ -328,21 +342,26 @@ class DataLoader:
         )
 
     def events_to_df(
-        self, fp_event: str, task: str, session: str, run: int, tr: float
+        self,
+        fp_event: str | list[tuple[str, str]],
+        task: str,
+        session: str,
+        run: int | None,
+        tr: float,
     ) -> tuple[pd.DataFrame, list[str], dict[str, tuple[float, float]]]:
         """
         Load BIDS-formatted event files as a pandas DataFrame.
 
         Parameters
         ----------
-        fp_event : str
-            The path to the event file.
+        fp_event : str | list[tuple[str, str]]
+            The path to the event file. For AFNI events, this is a list of onset-duration file path tuples.
         task: str
             Task label
         session : str
             The session identifier.
-        run : int
-            The run number.
+        run : int | None
+            The run number, or None if not applicable.
         tr : float
             The repetition time (TR) of the fMRI acquisition.
 
@@ -355,7 +374,24 @@ class DataLoader:
         dict[str, tuple[float, float]]
             The onset and offset of each condition in TR units.
         """
-        event_df = pd.read_csv(fp_event, delimiter="\t")
+        if self.dataset == "euskalibur":
+            if not isinstance(fp_event, list):
+                raise ValueError(
+                    "For Euskalibur dataset, fp_event must be a list of onset-duration file path tuples."
+                )
+            conditions = EUSKALIBUR_CONDITION_LABELS.get(task, [])
+            if not conditions:
+                raise ValueError(f"No condition labels found for task: {task}")
+            event_df = create_event_df_afni(
+                fp_event=fp_event, task=task, conditions=conditions
+            )
+        else:
+            if not isinstance(fp_event, str):
+                raise ValueError(
+                    "For non-Euskalibur datasets, fp_event must be a string path to the event file."
+                )
+            event_df = pd.read_csv(fp_event, delimiter="\t")
+
         event_df = event_df.sort_values(by="onset")
         # insert session column
         event_df.insert(0, "session", session)
@@ -365,6 +401,7 @@ class DataLoader:
         event_df.insert(2, "run", run)
         # handle multitask block grouping
         if self.dataset == "multitask":
+            # Group the events into blocks based on the consecutive event structure.
             event_df = multitask_block_grouper(event_df)
             condition_onset_offsets = get_condition_onset_offsets(
                 event_df,
@@ -373,8 +410,7 @@ class DataLoader:
                 task_col="task",
                 offset_pad=5.0,
             )
-        elif self.dataset == "language":
-            # The BIDS task is the whole battery; trial types identify its blocks.
+        else:
             condition_onset_offsets = get_condition_onset_offsets(
                 event_df,
                 task_grouper_cols=["trial_type"],
@@ -382,8 +418,6 @@ class DataLoader:
                 task_col="trial_type",
                 offset_pad=5.0,
             )
-        else:
-            raise ValueError(f"Unsupported dataset type: {self.dataset}")
 
         # filter out rest trials
         if self.dataset == "multitask":
@@ -395,19 +429,23 @@ class DataLoader:
         elif self.dataset == "language":
             event_df = event_df[event_df["trial_type"] != LANGUAGE_REST_LABEL_TASK]
 
+        rest_labels = (
+            MULTITASK_REST_LABEL_TASK_A,
+            MULTITASK_REST_LABEL_TASK_B,
+            LANGUAGE_REST_LABEL_TASK,
+        )
         # Rest is not modeled or included in the condition-level score summary.
-        for rest_label in (MULTITASK_REST_LABEL_TASK_A, MULTITASK_REST_LABEL_TASK_B):
+        for rest_label in rest_labels:
             condition_onset_offsets.pop(rest_label, None)
 
         # get unique conditions from the event dataframe
         conditions = event_df["trial_type"].unique()
-
         return event_df, list(conditions), condition_onset_offsets
 
     def load_fmri(
         self,
         fp: str,
-        normalize: bool = False,
+        normalize_fmri: bool = False,
         verbose: bool = True,
     ) -> np.ndarray:
         """
@@ -418,7 +456,7 @@ class DataLoader:
         ----------
         fp : str
             NIfTI file path.
-        normalize : bool, optional
+        normalize_fmri : bool, optional
             Whether to z-score the fMRI data across time, by default False.
         verbose : bool, optional
             Whether to print warnings during loading, by default True.
@@ -452,7 +490,7 @@ class DataLoader:
                 f"fMRI file {fp} contains non-finite values. Check mask or preprocessing outputs"
             )
 
-        if normalize:
+        if normalize_fmri:
             data_2d = zscore(data_2d, axis=0)
             data_2d = np.array(data_2d)
             # check for the introduction of NaNs
@@ -467,6 +505,30 @@ class DataLoader:
 
         return data_2d
 
+    def load_physio(self, fp: str, normalize_physio: bool = False) -> pd.DataFrame:
+        """
+        Load a preprocessed physio table. Currently supports TSV.GZ files.
+
+        Parameters
+        ----------
+        fp : str
+            Path to the physio file. Expected to be a gzipped TSV when coming from
+            the pipelines in this repository.
+        normalize_physio : bool
+            Z-score each numeric column across time.
+
+        Returns
+        -------
+        pd.DataFrame
+        """
+
+        df = pd.read_csv(fp, sep="\t", compression="gzip")
+
+        if normalize_physio:
+            df = df.apply(lambda x: zscore(x), axis=0)  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+        return df
+
     def to_4d(self, fmri_data: np.ndarray) -> nib.Nifti1Image:
         """
         Unmask a 2D fMRI array (time x voxels) back to a 4D NIfTI using the provided mask.
@@ -476,3 +538,23 @@ class DataLoader:
             "to_4d did not return a Nifti1Image."
         )
         return fmri_4d_img
+
+    def _check_file_return_valid(
+        self,
+        fp: list[str] | list[list[tuple[str, str]]],
+        file_type: str,
+        session: str,
+        task: str,
+        run: int | None,
+    ) -> None:
+        if len(fp) == 0:
+            raise ValueError(
+                f"Warning: No {file_type} file found for session '{session}' "
+                f"and task '{task}' and run {run}."
+            )
+        elif len(fp) > 1:
+            raise ValueError(
+                f"Multiple {file_type} files found for session '{session}' "
+                f"and task '{task}' "
+                f"and run {run}."
+            )

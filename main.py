@@ -89,7 +89,12 @@ def main(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("-s", "--subject", required=True)
-    p.add_argument("-d", "--dataset", required=True, choices=("multitask", "language"))
+    p.add_argument(
+        "-d",
+        "--dataset",
+        required=True,
+        choices=("multitask", "language", "euskalibur"),
+    )
     p.add_argument("-o", "--out-dir", "--out_dir", type=Path, default=Path("outputs"))
     p.add_argument("--lambda-nuclear", "--lambda_nuclear", type=float, default=1e3)
     p.add_argument("--lambda-l2", "--lambda_l2", type=float, default=10.0)

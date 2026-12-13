@@ -8,6 +8,52 @@ import pandas as pd
 from task_latent.constants import MULTITASK_MERGED_TASKS, MULTITASK_TASK_TYPES
 
 
+def create_event_df_afni(
+    fp_event: list[tuple[str, str]], task: str, conditions: list[str]
+) -> pd.DataFrame:
+    """
+    Convert AFNI event files to a pandas DataFrame.
+
+    Parameters
+    ----------
+    fp_event : list of tuple of str
+        List of onset-duration file path tuples.
+    task : str
+        The task identifier.
+    conditions : list of str
+        The list of condition labels for the task.
+
+    Returns
+    -------
+    pd.DataFrame
+        A DataFrame containing the event information.
+    """
+    # conditions are determined based on the task using the Euskalibur condition labels.
+
+    fps_onset = [ef[0] for ef in fp_event]
+    fps_duration = [ef[1] for ef in fp_event]
+
+    # extract event timings
+    event_timing = []
+    for c in conditions:
+        if task == "pinel" or task == "motor":
+            onsets, durations = _extract_timing_pinel_motor(
+                fps_onset=fps_onset, fps_duration=fps_duration, condition=c
+            )
+        elif task == "simon":
+            onsets, durations = _extract_timing_simon(fps_onset=fps_onset, condition=c)
+        else:
+            raise NotImplementedError(
+                f"Event extraction not implemented for task '{task}'"
+            )
+
+        for onset, duration in zip(onsets, durations):
+            event_timing.append((onset, duration, c))
+
+    event_df = pd.DataFrame(event_timing, columns=["onset", "duration", "trial_type"])
+    return event_df
+
+
 def multitask_block_grouper(event_df: pd.DataFrame) -> pd.DataFrame:
     """
     Group events in the multitask battery fMRI dataset by task blocks.
@@ -194,3 +240,122 @@ def get_condition_onset_offsets(
             np.ceil(((group["onset"] + group["duration"]).max() + offset_pad) / tr),
         )
     return onset_offsets
+
+
+def _extract_timing_pinel_motor(
+    fps_onset: list[str], fps_duration: list[str], condition: str
+) -> tuple[list[float], list[float]]:
+    """Extract timing information for a specific condition from onset and duration file paths for pinel and
+    motor conditions in the Euskalibur dataset.
+
+    Parameters:
+    ----------
+    fps_onset : list[str]
+        List of file paths to onset files.
+    fps_duration : list[str]
+        List of file paths to duration files.
+    condition : str
+        The condition to extract timing information for.
+
+    Raises:
+        ValueError: If no onset files are found for the condition.
+        ValueError: If multiple onset files are found for the condition.
+        ValueError: If no duration files are found for the condition.
+        ValueError: If multiple duration files are found for the condition.
+
+    Returns:
+        tuple[list[float], list[float]]: A tuple containing two lists: the onsets and durations for the condition.
+    """
+    # find onset files for condition
+    fp_condition_onset = [fp for fp in fps_onset if condition in fp]
+    if len(fp_condition_onset) == 0:
+        raise ValueError(
+            f"No onset files found for condition: {condition} in pinel task"
+        )
+    elif len(fp_condition_onset) > 1:
+        raise ValueError(
+            f"Multiple onset files found for condition: {condition} in pinel task"
+        )
+    # load onset files for condition
+    with open(fp_condition_onset[0], "r") as f:
+        c_onsets = [float(o) for o in f.read().strip().split(" ")]
+
+    # find duration files for condition
+    fp_condition_duration = [fp for fp in fps_duration if condition in fp]
+    if len(fp_condition_duration) == 0:
+        raise ValueError(
+            f"No duration files found for condition: {condition} in pinel task"
+        )
+    elif len(fp_condition_duration) > 1:
+        raise ValueError(
+            f"Multiple duration files found for condition: {condition} in pinel task"
+        )
+    # load duration files for condition
+    with open(fp_condition_duration[0], "r") as f:
+        c_durations = [float(d) for d in f.read().strip().split(" ")]
+
+    # extract timing information from file paths for pinel task
+    return c_onsets, c_durations
+
+
+def _extract_timing_simon(
+    fps_onset: list[str], condition: str
+) -> tuple[list[float], list[float]]:
+    """
+    Extract timing information for a specific condition from onset and duration
+    file paths for simon task in the euskalibur dataset. The simon task has onset and duration in the onset
+    files, so only the onset files are used. Each space-separated value has the onset
+    in the first position, and the duration in the second position, separated by a colon ':'.
+    In some cases, the subject responded correctly to all trials of a condition. In these cases,
+    the onset file will contain one entry with a value of '-1:0' to indicate no incorrect trials.
+
+    Parameters:
+    ----------
+    fps_onset : list[str]
+        List of file paths to onset files.
+    condition : str
+        The condition to extract timing information for.
+
+    Raises:
+        ValueError: If no onset files are found for the condition.
+        ValueError: If more than two onset files are found for the condition (correct and incorrect conditions).
+
+    Returns:
+        tuple[list[float], list[float]]: A tuple containing two lists: the onsets and durations for the condition.
+    """
+    # find onset files for condition
+    fps_condition_onset = [fp for fp in fps_onset if condition in fp]
+    if len(fps_condition_onset) == 0:
+        raise ValueError(
+            f"No onset files found for condition: {condition} in simon task"
+        )
+    elif len(fps_condition_onset) == 1:
+        raise ValueError(
+            f"Only one onset file found for condition: {condition} in simon task. Two files expected (correct and incorrect conditions)."
+        )
+    elif len(fps_condition_onset) > 2:
+        raise ValueError(
+            f"More than two onset files found for condition: {condition} in simon task"
+        )
+
+    # load onset files for correct and incorrect conditions
+    c_onsets = []
+    c_durations = []
+    for fp in fps_condition_onset:
+        with open(fp, "r") as f:
+            c_onset_duration = [o.split(":") for o in f.read().strip().split(" ")]
+            try:
+                c_onsets.extend(
+                    [float(od[0]) for od in c_onset_duration if float(od[0]) >= 0]
+                )
+                c_durations.extend(
+                    [float(od[1]) for od in c_onset_duration if float(od[0]) >= 0]
+                )
+            except IndexError:
+                raise ValueError(
+                    f"Onset file for condition: {condition} in simon task does not have correct format."
+                    " Each value should have onset and duration separated by a colon ':'."
+                )
+
+    # extract timing information from file paths for simon task
+    return c_onsets, c_durations

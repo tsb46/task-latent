@@ -81,7 +81,12 @@ def run(args: argparse.Namespace) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("-s", "--subject", required=True)
-    p.add_argument("-d", "--dataset", required=True, choices=("multitask", "language"))
+    p.add_argument(
+        "-d",
+        "--dataset",
+        required=True,
+        choices=("multitask", "language", "euskalibur"),
+    )
     p.add_argument(
         "--lambda-nuclear",
         "--lambda_nuclear",

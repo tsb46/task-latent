@@ -10,10 +10,13 @@ from bids import BIDSLayout, BIDSLayoutIndexer
 from bids.layout import Query
 
 from task_latent.constants import (
+    EUSKALIBUR_DERIVATIVES_DIR,
+    EUSKALIBUR_RAW_DIR,
     LANGUAGE_DERIVATIVES_DIR,
     LANGUAGE_RAW_DIR,
     MULTITASK_DERIVATIVES_DIR,
     MULTITASK_RAW_DIR,
+    TR_EUSKALIBUR,
 )
 
 
@@ -22,13 +25,15 @@ class FileMapper:
     Maps file paths for a specific subject's fMRI data in BIDS dataset.
     """
 
-    def __init__(self, dataset: Literal["multitask", "language"], subject: str):
+    def __init__(
+        self, dataset: Literal["multitask", "language", "euskalibur"], subject: str
+    ):
         """
         Initialize the FileMapper for a specific subject.
 
         Parameters
         ----------
-        dataset : {'multitask', 'language'}
+        dataset : {'multitask', 'language', 'euskalibur'}
             The dataset name.
         subject : str
             The subject identifier.
@@ -54,9 +59,12 @@ class FileMapper:
         elif self.dataset == "language":
             raw_dir = LANGUAGE_RAW_DIR
             deriv_dir = LANGUAGE_DERIVATIVES_DIR
+        elif self.dataset == "euskalibur":
+            raw_dir = EUSKALIBUR_RAW_DIR
+            deriv_dir = EUSKALIBUR_DERIVATIVES_DIR
         else:
             raise ValueError(
-                "Dataset must be 'multitask' or 'language' for FileMapper."
+                "Dataset must be 'multitask', 'language', or 'euskalibur' for FileMapper."
             )
         # The BIDSLayout initialization can be slow, especially for large datasets, use the ignore pattern to speed it up
         self.layout = BIDSLayout(
@@ -82,6 +90,9 @@ class FileMapper:
         )
         # get the tasks for the subject
         self.tasks = self.layout.get_tasks(scope="derivatives", subject=self.subject)
+        # for the euskalbur dataset, we exclude the breath-hold task
+        if self.dataset == "euskalibur" and "breathhold" in self.tasks:
+            self.tasks.remove("breathhold")
         # create a nested dictionary to store iterations over tasks, sessions, and runs
         self._create_task_session_run_iter()
 
@@ -206,6 +217,41 @@ class FileMapper:
             confound_files.extend(files)
         return confound_files
 
+    def get_physio_files(
+        self,
+        task: str,
+        sessions: list[str] | None = None,
+    ) -> list[str]:
+        """
+        Get the physiological files from all sessions for a specific task.
+        Physiological files are only available for the euskalibur dataset.
+
+        Parameters
+        ----------
+        task : str
+            The task identifier.
+        sessions : list of str, optional
+            The sessions to include. If None, all sessions are included.
+
+        Returns
+        -------
+        list of str
+            A list of physiological file paths.
+        """
+        # if session is selected, ensure that it's valid
+        if sessions is not None:
+            for session in sessions:
+                if session not in self.sessions:
+                    raise ValueError(
+                        f"Session '{session}' is not valid for subject '{self.subject}'."
+                    )
+
+        physio_files = []
+        for session in sessions if sessions is not None else self.sessions:
+            files = self.get_session_physio_files(session, task)
+            physio_files.extend(files)
+        return physio_files
+
     @staticmethod
     def get_out_directory(fp: str) -> str:
         """
@@ -247,7 +293,7 @@ class FileMapper:
         run: str | None = None,
         *,
         exact_run: bool = False,
-    ) -> list[str]:
+    ) -> list[str] | list[list[tuple[str, str]]]:
         """
         Get the event files for a specific session and task.
 
@@ -265,9 +311,17 @@ class FileMapper:
 
         Returns
         -------
-        list of str
-            List of event file paths.
+        list of str | list of list[tuple[str, str]]
+            List of event file paths or list of onset-duration file path tuples for AFNI events.
+            For AFNI events, this will be a list of lists of onset-duration file path tuples:
+            There is only one run for each session-task combination in the Euskalibur dataset, so the
+            outer list will contain a single element:
+            [[("onset_file", "duration_file"), ...]]
+
         """
+        if self.dataset == "euskalibur":
+            return [self._get_event_files_afni(session, task, run, exact_run=exact_run)]
+
         # .get() doesn't return files if run is None, so we handle both cases
         if run is None and not exact_run:
             bids_files = self.layout.get(
@@ -291,6 +345,82 @@ class FileMapper:
         filenames = [f.path for f in bids_files]
 
         return filenames
+
+    def _get_event_files_afni(
+        self,
+        session: str,
+        task: str,
+        run: str | None = None,
+        *,
+        exact_run: bool = False,
+    ) -> list[tuple[str, str]]:
+        """
+        Get the onset and duration AFNI event files for a specific session and task.
+        Euskalibur dataset event files are stored as AFNI-compatible onset and duration files.
+
+        Onset and duration files are separated by task conditions, so multiple files may be returned
+        for a single session and task combination.
+
+        Parameters
+        ----------
+        session : str
+            The session identifier.
+        task : str
+            The task identifier.
+        run : str, optional
+            The run identifier. If provided, only files for this run will be returned.
+        exact_run : bool, optional
+            If True and run is None, only return events without a run entity.
+            Otherwise a None run returns events for all runs.
+
+        Returns
+        -------
+        list of tuple of str
+            List of AFNI event file paths, each represented as a tuple of (onset_file, duration_file).
+        """
+        if exact_run and run is None:
+            bids_files_onset = self.layout.get(
+                subject=self.subject,
+                session=session,
+                task=task,
+                suffix="onset",
+                extension=".1D",
+            )
+        else:
+            bids_files_onset = self.layout.get(
+                subject=self.subject,
+                session=session,
+                task=task,
+                suffix="onset",
+                extension=".1D",
+                run=Query.NONE if run is None else run,
+            )
+        fp_onsets = [f.path for f in bids_files_onset]
+        # for the simon task, no duration files are provided for congruent/incongruent events
+        # so we will return None for duration files
+        if task == "simon":
+            fp_durations = [""] * len(bids_files_onset)
+        else:
+            if exact_run and run is None:
+                bids_files_duration = self.layout.get(
+                    subject=self.subject,
+                    session=session,
+                    task=task,
+                    suffix="duration",
+                    extension=".1D",
+                )
+            else:
+                bids_files_duration = self.layout.get(
+                    subject=self.subject,
+                    session=session,
+                    task=task,
+                    suffix="duration",
+                    extension=".1D",
+                    run=Query.NONE if run is None else run,
+                )
+            fp_durations = [f.path for f in bids_files_duration]
+
+        return list(zip(fp_onsets, fp_durations))
 
     def get_session_fmri_files(
         self,
@@ -402,6 +532,42 @@ class FileMapper:
 
         return filenames
 
+    def get_session_physio_files(
+        self,
+        session: str,
+        task: str,
+        run: str | None = None,
+    ) -> list[str]:
+        """
+        Get the physiological file paths for a specific session and task.
+        Physiological files are only available for the euskalibur dataset.
+
+        Parameters
+        ----------
+        session : str
+            The session identifier.
+        task : str
+            The task identifier.
+        run : str, optional
+            The run identifier. If provided, only files for this run will be returned.
+
+        Returns
+        -------
+        list of str
+            A list of physiological file paths.
+        """
+        bids_files = self.layout.get(
+            scope="derivatives",
+            subject=self.subject,
+            session=session,
+            task=task,
+            suffix="physio",
+            extension=".tsv.gz",
+            run=run,
+        )
+        filenames = [f.path for f in bids_files]
+        return filenames
+
     def get_tr(self, task: str) -> float:
         """
         Get the repetition time (TR) for a specific task.
@@ -416,6 +582,10 @@ class FileMapper:
         float
             The repetition time (TR) in seconds.
         """
+        # TODO: Reorganize Euskalbir bids directory structure to make TR retrieval consistent with other datasets
+        if self.dataset == "euskalibur":
+            return TR_EUSKALIBUR
+
         tr = self.layout.get_tr(
             derivatives=True,
             subject=self.subject,
