@@ -1,124 +1,244 @@
-"""
-Run-wise split-half cross-validation utilities for multi-task fMRI regression.
+"""Model-agnostic whole-run cross-validation for stacked fMRI responses.
 
-Whole runs are held out so that temporally adjacent samples never straddle the
-train/validation boundary.
+Any estimator with ``fit(X, Y)`` and ``predict(X)`` can be tuned: pass a
+factory (usually the class) and a hyperparameter grid whose keys are the
+factory's keyword arguments. Runs are never split across folds, and R² is
+centered within each held-out run before pooling.
+
+``cross_validate`` returns ``config``, ``splits``, ``results`` (one record per
+candidate with ``params``, pooled ``metrics``, ``folds`` and ``by_window``) and
+``selected`` (the best ``params``). Scores used for selection are optimistic
+for the winner and are not an independent estimate of generalization.
 """
 
-from dataclasses import dataclass
+from __future__ import annotations
+
+import itertools
+from collections.abc import Callable, Hashable, Mapping, Sequence
+from typing import Any, TypeVar
 
 import numpy as np
-from scipy.linalg import block_diag
 
-from task_latent.dataset.loader import Dataset
-
-
-@dataclass(frozen=True)
-class Fold:
-    """Scan indices (into the Dataset lists) used for training and validation."""
-
-    train: list[int]
-    val: list[int]
+WindowKey = TypeVar("WindowKey", bound=Hashable)
+Windows = Mapping[WindowKey, Sequence["np.ndarray | None"]]
 
 
-def _run_sort_key(meta) -> tuple[str, str, int]:
-    run = str(meta.run) if meta.run is not None else ""
-    return (meta.ped, str(meta.session), int(run) if run.isdigit() else 0)
+def param_candidates(param_grid: Mapping[str, Any] | Sequence[Mapping[str, Any]]):
+    """Expand a grid ``{name: values}`` (Cartesian product) or explicit dict list."""
+    if isinstance(param_grid, Mapping):
+        values = [
+            list(v) if isinstance(v, (list, tuple, np.ndarray)) else [v]
+            for v in param_grid.values()
+        ]
+        if any(not v for v in values):
+            raise ValueError("every hyperparameter needs at least one value")
+        return [dict(zip(param_grid, combo)) for combo in itertools.product(*values)]
+    candidates = [dict(p) for p in param_grid]
+    if not candidates:
+        raise ValueError("param_grid must contain at least one candidate")
+    return candidates
 
 
-def make_run_splits(data: Dataset) -> list[Fold]:
-    """
-    Build two split-half folds (A->B and B->A) by assigning whole runs to halves.
-
-    Runs within a task are sorted by (ped, session, run) and alternated between the
-    halves, which keeps AP/PA runs balanced across halves. Tasks with a single run
-    are always in the training set and never validated.
-    """
-    half: dict[int, int] = {}
-    single_run: list[int] = []
-    for runs in data.task_index.values():
-        if len(runs) == 1:
-            single_run.extend(runs)
-            continue
-        # loader order is not deterministic, so sort before assigning halves
-        ordered = sorted(runs, key=lambda r: _run_sort_key(data.scan_metadata[r]))
-        # alternating over the sorted list puts AP and PA of a 2-run task in opposite halves
-        for i, r in enumerate(ordered):
-            half[r] = i % 2
-
-    if not half:
-        raise ValueError("No task has more than one run; cannot build CV folds.")
-
-    halves = [[r for r, h in half.items() if h == k] for k in (0, 1)]
-    # single-run tasks join the training side of both folds
+def run_splits(n_runs: int, n_splits: int, seed: int = 0) -> list[dict[str, list[int]]]:
+    """Randomly partition run indices into ``n_splits`` disjoint validation folds."""
+    if not 2 <= n_splits <= n_runs:
+        raise ValueError(f"n_splits must be between 2 and the {n_runs} runs")
+    order = np.random.default_rng(seed).permutation(n_runs)
     return [
-        Fold(train=sorted(halves[0] + single_run), val=sorted(halves[1])),
-        Fold(train=sorted(halves[1] + single_run), val=sorted(halves[0])),
+        {
+            "train": sorted(int(i) for i in np.setdiff1d(order, fold)),
+            "validation": sorted(int(i) for i in fold),
+        }
+        for fold in np.array_split(order, n_splits)
     ]
 
 
-def task_column_slices(
-    task_index: dict[str, list[int]], X_runs: dict[int, np.ndarray]
-) -> dict[str, slice]:
-    """Column slice of each task's block in the block-diagonal design (task order = task_index)."""
-    slices = {}
-    start = 0
-    for task, runs in task_index.items():
-        if not runs:
-            continue
-        width = X_runs[runs[0]].shape[1]
-        slices[task] = slice(start, start + width)
-        start += width
-    return slices
+def _empty(n_voxels: int) -> dict[str, Any]:
+    return {
+        "sse": np.zeros(n_voxels),
+        "sst": np.zeros(n_voxels),
+        "energy": np.zeros(n_voxels),
+        "frames": 0,
+        "runs": 0,
+    }
 
 
-def build_train_matrices(
-    fold: Fold,
-    task_index: dict[str, list[int]],
-    X_runs: dict[int, np.ndarray],
-    Y_runs: list[np.ndarray],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Block-diagonal training design (tasks on the diagonal) and stacked fMRI."""
-    train = set(fold.train)
-    X_blocks, Y_blocks = [], []
-    for runs in task_index.values():
-        sel = [r for r in runs if r in train]
-        if not sel:
-            raise ValueError("A task has no training runs in this fold.")
-        # stack a task's training runs in time; each task gets its own column block
-        X_blocks.append(np.vstack([X_runs[r] for r in sel]))
-        Y_blocks.append(np.vstack([Y_runs[r] for r in sel]))
-    # task order here must match task_column_slices so coefficient rows line up
-    return block_diag(*X_blocks), np.vstack(Y_blocks)
+def _add(stats: dict[str, Any], y: np.ndarray, pred: np.ndarray) -> None:
+    stats["sse"] += np.sum((y - pred) ** 2, axis=0)
+    stats["sst"] += np.sum((y - y.mean(axis=0)) ** 2, axis=0)
+    stats["energy"] += np.sum(y * y, axis=0)
+    stats["frames"] += len(y)
+    stats["runs"] += 1
 
 
-def score_fold(
-    coef: np.ndarray,
-    fold: Fold,
-    task_index: dict[str, list[int]],
-    X_runs: dict[int, np.ndarray],
-    Y_runs: list[np.ndarray],
-    col_slices: dict[str, slice],
-) -> dict[str, float]:
+def _merge(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    for key in dst:
+        dst[key] += src[key]
+
+
+def _finish(stats: dict[str, Any], keep_voxels: bool = True) -> dict[str, Any]:
+    """Turn pooled sums into R²/MSE; voxels with negligible SST get NaN R²."""
+    sse, sst = stats["sse"], stats["sst"]
+    valid = sst > np.finfo(float).eps ** 2 * stats["frames"] * stats["energy"]
+    r2 = 1 - np.divide(sse, sst, out=np.full_like(sse, np.nan), where=valid)
+    out = {
+        "r2_mean": float(r2[valid].mean()) if valid.any() else float("nan"),
+        "mse_mean": float(sse.mean() / stats["frames"]),
+        "r2_valid_voxels": int(valid.sum()),
+        "frames": stats["frames"],
+        "runs": stats["runs"],
+    }
+    return {**out, "r2": r2, "mse": sse / stats["frames"]} if keep_voxels else out
+
+
+def _accumulate_runs(predict, X_runs, Y_runs, indices, windows, overall, by_window):
+    for i in indices:
+        y = np.asarray(Y_runs[i], dtype=np.float64)
+        pred = np.asarray(predict(X_runs[i]), dtype=np.float64)
+        if pred.shape != y.shape or not np.isfinite(pred).all():
+            raise ValueError("predict returned invalid predictions")
+        _add(overall, y, pred)
+        for name, masks in windows.items():
+            mask = masks[i]
+            if mask is not None and mask.any():
+                stats = by_window.setdefault(name, _empty(y.shape[1]))
+                _add(stats, y[mask], pred[mask])
+
+
+def score_runs(
+    predict: Callable[[np.ndarray], np.ndarray],
+    X_runs: Sequence[np.ndarray],
+    Y_runs: Sequence[np.ndarray],
+    windows: Windows[WindowKey] | None = None,
+    indices: Sequence[int] | None = None,
+) -> tuple[dict[str, Any], dict[WindowKey, dict[str, Any]]]:
+    """Score ``predict`` on runs; returns overall and per-window R²/MSE.
+
+    ``windows`` maps a label to one boolean frame mask (or ``None``) per run.
+    Window SST is centered within each run's window, so windows may overlap.
     """
-    Per-task validation R2: voxelwise 1 - SSR/SST pooled over the task's held-out
-    runs (each run demeaned), averaged over voxels.
+    indices = range(len(X_runs)) if indices is None else indices
+    overall = _empty(Y_runs[0].shape[1])
+    by_window: dict[WindowKey, dict[str, Any]] = {}
+    _accumulate_runs(
+        predict, X_runs, Y_runs, indices, windows or {}, overall, by_window
+    )
+    return _finish(overall), {k: _finish(v) for k, v in by_window.items()}
+
+
+def _validate(X_runs, Y_runs, windows, run_ids):
+    X = [np.asarray(x) for x in X_runs]
+    Y = [np.asarray(y) for y in Y_runs]
+    if not X or len(X) != len(Y):
+        raise ValueError("X_runs and Y_runs must be nonempty and aligned")
+    p, v = X[0].shape[1], Y[0].shape[1]
+    for x, y in zip(X, Y):
+        if x.ndim != 2 or y.ndim != 2 or x.shape[1] != p or y.shape != (len(x), v):
+            raise ValueError("runs must be 2D with matching frames, features, voxels")
+        if not (np.isfinite(x).all() and np.isfinite(y).all()):
+            raise ValueError("runs must be finite")
+    windows = dict(windows or {})
+    if any(len(masks) != len(X) for masks in windows.values()):
+        raise ValueError("each window needs one mask (or None) per run")
+    ids = list(range(len(X))) if run_ids is None else list(run_ids)
+    if len(ids) != len(X) or len(set(ids)) != len(ids):
+        raise ValueError("run_ids must be unique and aligned with runs")
+    return X, Y, windows, ids
+
+
+def cross_validate(
+    model_factory: Callable[..., Any],
+    param_grid: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    X_runs: Sequence[np.ndarray],
+    Y_runs: Sequence[np.ndarray],
+    *,
+    n_splits: int = 5,
+    seed: int = 0,
+    run_ids: Sequence[Hashable] | None = None,
+    windows: Windows[WindowKey] | None = None,
+    diagnostics: Callable[[Any], Mapping[str, Any]] | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Select hyperparameters by whole-run CV on pooled held-out voxel R².
+
+    Parameters
+    ----------
+    model_factory : callable
+        Called as ``model_factory(**params)``; the result needs ``fit(X, Y)``
+        (on stacked training runs) and ``predict(X)``.
+    param_grid : mapping or sequence of mappings
+        ``{name: values}`` expands to a Cartesian product; a list of dicts is
+        used as given. Exact ties go to the earliest candidate.
+    X_runs, Y_runs : sequences of arrays
+        Per-run designs ``(T_i, P)`` and fMRI ``(T_i, V)``.
+    windows : mapping, optional
+        Label -> per-run boolean frame masks for descriptive window scores.
+    diagnostics : callable, optional
+        Called with each fitted model; its returned dict is stored in the fold
+        record and passed to ``progress``.
+    progress : callable, optional
+        Receives one event dict after each fit.
     """
-    val = set(fold.val)
-    scores = {}
-    for task, runs in task_index.items():
-        sel = [r for r in runs if r in val]
-        if not sel:
-            continue
-        # the design is block-diagonal, so a run is predicted from its own task's rows only
-        B = coef[col_slices[task]]
-        ssr = 0.0
-        sst = 0.0
-        for r in sel:
-            # demean per run so the baseline is each run's own mean, not the train mean
-            Y = Y_runs[r] - Y_runs[r].mean(axis=0)
-            ssr = ssr + ((Y - X_runs[r] @ B) ** 2).sum(axis=0)
-            sst = sst + (Y**2).sum(axis=0)
-        # R2 per voxel, then averaged; the floor avoids dividing by zero for flat voxels
-        scores[task] = float(np.mean(1.0 - ssr / np.maximum(sst, 1e-12)))
-    return scores
+    X, Y, windows, ids = _validate(X_runs, Y_runs, windows, run_ids)
+    candidates = param_candidates(param_grid)
+    splits = run_splits(len(X), n_splits, seed)
+    for split in splits:
+        split["train_ids"] = [ids[i] for i in split["train"]]
+        split["validation_ids"] = [ids[i] for i in split["validation"]]
+    n_voxels = Y[0].shape[1]
+
+    results = []
+    for c, params in enumerate(candidates, start=1):
+        pooled, by_window, folds = _empty(n_voxels), {}, []
+        for f, split in enumerate(splits, start=1):
+            model = model_factory(**params)
+            model.fit(
+                np.vstack([X[i] for i in split["train"]]),
+                np.vstack([Y[i] for i in split["train"]]),
+            )
+            fold = _empty(n_voxels)
+            _accumulate_runs(
+                model.predict, X, Y, split["validation"], windows, fold, by_window
+            )
+            _merge(pooled, fold)
+            metrics = _finish(fold, keep_voxels=False)
+            if diagnostics is not None:
+                metrics.update(diagnostics(model))
+            folds.append({"validation": split["validation"], **metrics})
+            if progress is not None:
+                progress(
+                    {
+                        "candidate": c,
+                        "n_candidates": len(candidates),
+                        "params": params,
+                        "fold": f,
+                        "n_folds": len(splits),
+                        **metrics,
+                    }
+                )
+        results.append(
+            {
+                "params": params,
+                "metrics": _finish(pooled),
+                "folds": folds,
+                "by_window": {
+                    k: _finish(v, keep_voxels=False) for k, v in by_window.items()
+                },
+            }
+        )
+
+    scores = [r["metrics"]["r2_mean"] for r in results]
+    if not np.isfinite(scores).all():
+        raise ValueError("a candidate has no finite pooled held-out R²")
+    return {
+        "config": {
+            "n_splits": n_splits,
+            "seed": seed,
+            "param_grid": candidates,
+            "run_ids": ids,
+            "scoring": "pooled held-out voxel R²; SST centered within each run",
+        },
+        "splits": splits,
+        "results": results,
+        "selected": dict(results[int(np.argmax(scores))]["params"]),
+    }

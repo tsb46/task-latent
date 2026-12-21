@@ -6,6 +6,9 @@ dist/
 wheels/
 *.egg-info
 
+# vscode
+.vscode/
+
 # ignore macOS system files
 .DS_Store
 
@@ -16,6 +19,8 @@ env/
 # scratch directory and python script
 scratch.py
 scratch/
+scratch.ipynb
 
 # ignore data directory
 data/
+outputs/
