@@ -1,6 +1,7 @@
 """Tests for the model-agnostic cross-validation module."""
 
 import unittest
+from typing import assert_type
 
 import numpy as np
 
@@ -133,6 +134,17 @@ class CrossValidationTests(unittest.TestCase):
         self.assertEqual(by_window["w"]["frames"], 10)
         self.assertEqual(by_window["w"]["runs"], 1)
         np.testing.assert_allclose(by_window["w"]["r2"], expected)
+
+    def test_tuple_window_keys_keep_their_type(self):
+        X, Y = synthetic(n_runs=2)
+        model = Ridge(0.1).fit(np.vstack(X), np.vstack(Y))
+        masks: dict[tuple[str, ...], list[np.ndarray | None]] = {
+            ("task",): [np.ones(len(X[0]), dtype=bool), None]
+        }
+        _, by_window = score_runs(model.predict, X, Y, masks)
+        key = assert_type(next(iter(by_window)), tuple[str, ...])
+        self.assertEqual(key, ("task",))
+        self.assertEqual(by_window[key]["frames"], len(X[0]))
 
     def test_diagnostics_hook_reaches_folds_and_progress(self):
         X, Y = synthetic(n_runs=4)

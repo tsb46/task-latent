@@ -1,6 +1,6 @@
 """Tune nuclear-norm regression hyperparameters with whole-run cross-validation.
 
-Writes a standalone pickle report; ``main.py`` does not read it.
+Writes a standalone pickle report; the fitting command does not read it.
 """
 
 import argparse

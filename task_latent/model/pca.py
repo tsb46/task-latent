@@ -1,4 +1,4 @@
-"""Pooled, voxel-centered spatial PCA for rest runs."""
+"""Pooled, voxel-centered spatial PCA"""
 
 import warnings
 
@@ -38,7 +38,7 @@ def _runs(values, name):
     return arrays
 
 
-class RestPCA:
+class SpatialPCA:
     """Estimate a spatial basis from pooled rest runs using scikit-learn PCA.
 
     Parameters

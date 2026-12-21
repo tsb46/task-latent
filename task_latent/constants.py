@@ -7,7 +7,7 @@ from typing import Literal
 # FMRIPREP Slice timing reference value (needed for appropriate HRF timing)
 SLICE_TIMING_REF: float = 0.5  # reference slice timing as a fraction of TR
 
-# given the idiosyncratic organization of the Euskalibur dataset, we define its TR separately
+# given the idiosyncratic BIDS organization of the Euskalibur dataset, we define its TR separately
 # this is OK because the TR is consistent across all sessions and runs in the dataset
 # TODO: Re-organize TR definitions for all datasets in a consistent manner
 TR_EUSKALIBUR: float = 1.5  # repetition time for Euskalibur dataset

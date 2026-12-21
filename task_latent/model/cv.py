@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 
-Windows = Mapping[Hashable, Sequence["np.ndarray | None"]]
+WindowKey = TypeVar("WindowKey", bound=Hashable)
+Windows = Mapping[WindowKey, Sequence["np.ndarray | None"]]
 
 
 def param_candidates(param_grid: Mapping[str, Any] | Sequence[Mapping[str, Any]]):
@@ -108,16 +109,17 @@ def score_runs(
     predict: Callable[[np.ndarray], np.ndarray],
     X_runs: Sequence[np.ndarray],
     Y_runs: Sequence[np.ndarray],
-    windows: Windows | None = None,
+    windows: Windows[WindowKey] | None = None,
     indices: Sequence[int] | None = None,
-) -> tuple[dict[str, Any], dict[Hashable, dict[str, Any]]]:
+) -> tuple[dict[str, Any], dict[WindowKey, dict[str, Any]]]:
     """Score ``predict`` on runs; returns overall and per-window R²/MSE.
 
     ``windows`` maps a label to one boolean frame mask (or ``None``) per run.
     Window SST is centered within each run's window, so windows may overlap.
     """
     indices = range(len(X_runs)) if indices is None else indices
-    overall, by_window = _empty(Y_runs[0].shape[1]), {}
+    overall = _empty(Y_runs[0].shape[1])
+    by_window: dict[WindowKey, dict[str, Any]] = {}
     _accumulate_runs(
         predict, X_runs, Y_runs, indices, windows or {}, overall, by_window
     )
@@ -153,7 +155,7 @@ def cross_validate(
     n_splits: int = 5,
     seed: int = 0,
     run_ids: Sequence[Hashable] | None = None,
-    windows: Windows | None = None,
+    windows: Windows[WindowKey] | None = None,
     diagnostics: Callable[[Any], Mapping[str, Any]] | None = None,
     progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:

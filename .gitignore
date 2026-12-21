@@ -6,6 +6,9 @@ dist/
 wheels/
 *.egg-info
 
+# vscode
+.vscode/
+
 # ignore macOS system files
 .DS_Store
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from task_latent.dataset.loader import DataLoader
+from task_latent.io.spatial import mask_geometry
 from task_latent.model.cv import score_runs
 from task_latent.model.design import (
     build_run_designs,
@@ -37,6 +38,14 @@ def main(args: argparse.Namespace) -> None:
     model.feature_labels_ = labels  # type: ignore[attr-defined]
     model.condition_scales_ = scales  # type: ignore[attr-defined]
     model.hrf_basis_ = hrf  # type: ignore[attr-defined]
+    if args.save_model:
+        fingerprint, coordinates = mask_geometry(loader.mask)
+        if model.Vt_.shape[1] != len(coordinates):
+            raise ValueError("model voxel count does not match the loader mask")
+        model.subject_ = args.subject  # type: ignore[attr-defined]
+        model.dataset_ = args.dataset  # type: ignore[attr-defined]
+        model.mask_fingerprint_ = fingerprint  # type: ignore[attr-defined]
+        model.normalize_ = True  # type: ignore[attr-defined]
 
     # In-sample: the model is fit on every run.
     overall, windows = score_runs(
