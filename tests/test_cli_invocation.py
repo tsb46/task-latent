@@ -12,7 +12,13 @@ class CliInvocationTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         env = os.environ.copy()
         env.pop("PYTHONPATH", None)
-        for module in ("main", "fit_pca", "tune_lambda", "compare_subspaces"):
+        for module in (
+            "main",
+            "fit_pca",
+            "tune_lambda",
+            "compare_subspaces",
+            "evoked_bias",
+        ):
             with self.subTest(module=module):
                 result = subprocess.run(
                     [sys.executable, "-m", f"cli.{module}", "--help"],
