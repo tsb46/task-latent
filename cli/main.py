@@ -105,9 +105,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("multitask", "language", "euskalibur"),
     )
     p.add_argument("-o", "--out-dir", "--out_dir", type=Path, default=Path("outputs"))
-    p.add_argument("--lambda-nuclear", "--lambda_nuclear", type=float, default=1e3)
-    p.add_argument("--lambda-l2", "--lambda_l2", type=float, default=10.0)
-    p.add_argument("--gamma", type=float, default=1.0, help="adaptive weight exponent")
+    p.add_argument("--lambda-nuclear", "--lambda_nuclear", type=float, default=10.0)
+    p.add_argument("--lambda-l2", "--lambda_l2", type=float, default=0.01)
+    p.add_argument("--gamma", type=float, default=2.0, help="adaptive weight exponent")
     p.add_argument("--rank-k", "--rank_k", type=int, default=None)
     p.add_argument(
         "--regressor-type",
